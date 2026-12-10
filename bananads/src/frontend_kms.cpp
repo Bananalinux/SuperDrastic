@@ -71,6 +71,9 @@
 #ifdef BANANADS_GENGIS
 #include "gengis_renderer.h"
 #endif
+#ifdef BANANADS_2D
+#include "GPU2D_Banana.h"  // (BananaGrid4On: gengis_renderer.h brought it in only where Gengis is built, aarch64)
+#endif
 #include "cheats.h"
 #include "screenshot.h"
 #include "menu.h"
@@ -84,6 +87,14 @@ using melonDS::Platform::Log;
 using melonDS::Platform::LogLevel;
 
 namespace bananads {
+
+static bool grid4_on() {
+#ifdef BANANADS_2D
+    return melonDS::BananaGrid4On();
+#else
+    return false;
+#endif
+}
 
 static std::atomic<bool> g_quit{false};
 static std::atomic<bool> g_save{false};  // SIGUSR1: the quit writes the resume state, resume.on_quit or not
@@ -2318,7 +2329,7 @@ int run_kms(Emu& emu, const Config& cfg) {
                 touched = t;
             }
             if (const int g = dp.grid_req.exchange(-1); g >= 0) {
-                grid_now = emu.set_grid4(g ? dp.grid_lut : nullptr) && g && melonDS::BananaGrid4On();
+                grid_now = emu.set_grid4(g ? dp.grid_lut : nullptr) && g && grid4_on();
                 Log(LogLevel::Info, "[kms] grid in the 2D engine: %s\n", grid_now ? "on (its NEON writers checked against the tables)" :
                     g ? "NOT on (check failed): the GPU pass draws it" : "off");
             }
