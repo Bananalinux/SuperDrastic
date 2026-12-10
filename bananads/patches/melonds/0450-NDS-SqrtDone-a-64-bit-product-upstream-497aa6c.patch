@@ -1,0 +1,31 @@
+From 497aa6cdd26f45f8064b78916b00a773eab4ded7 Mon Sep 17 00:00:00 2001
+From: Kuratius <47481645+Kuratius@users.noreply.github.com>
+Date: Wed, 4 Nov 2026 23:54:02 +0100
+Subject: [PATCH] Use 64-bit type in SqrtDone() to fix an overflow (#2795)
+
+---
+ src/NDS.cpp | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/src/NDS.cpp b/src/NDS.cpp
+index c6dc85fa80..cd88ec2fa0 100644
+--- a/src/NDS.cpp
++++ b/src/NDS.cpp
+@@ -1879,7 +1879,7 @@ void NDS::SqrtDone(u32 param)
+     u64 val;
+     u32 res = 0;
+     u64 rem = 0;
+-    u32 prod = 0;
++    u64 prod = 0;
+     u32 nbits, topshift;
+ 
+     SqrtCnt &= ~0x8000;
+@@ -1903,7 +1903,7 @@ void NDS::SqrtDone(u32 param)
+         val <<= 2;
+         res <<= 1;
+ 
+-        prod = (res << 1) + 1;
++        prod = ((u64)res << 1) + 1;
+         if (rem >= prod)
+         {
+             rem -= prod;

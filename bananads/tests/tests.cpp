@@ -22,6 +22,29 @@ static int fails = 0;
         }                                                                \
     } while (0)
 
+#include "NDS.h"
+
+// melonDS's square root unit (patches/melonds/0450, melonDS #2795): once the root passes 2^31, the trial value
+// (root << 1) + 1 was made in 32 bits and lost its top bit, so a 64-bit root came out one too high.
+namespace {
+struct SqrtProbe : melonDS::NDS {
+    uint32_t root64(uint64_t v) {
+        SqrtCnt = 1;  // 64-bit mode
+        SqrtVal[0] = (uint32_t)v;
+        SqrtVal[1] = (uint32_t)(v >> 32);
+        SqrtDone(0);
+        return SqrtRes;
+    }
+};
+}
+
+static void test_sqrt64() {
+    auto nds = std::make_unique<SqrtProbe>();
+    CHECK(nds->root64(0xC000000000000000ull) == 0xDDB3D742u);  // was 0xDDB3D743
+    CHECK(nds->root64(0xFFFFFFFFFFFFFFFFull) == 0xFFFFFFFFu);
+    CHECK(nds->root64(0x4000000000000000ull) == 0x80000000u);
+}
+
 static void test_config() {
     Config c;
     CHECK(c.set_line("wifi.dns = altwfc"));
@@ -230,6 +253,7 @@ static void test_ff_speed() {
 }
 
 int main() {
+    test_sqrt64();
     test_config();
     test_wifi_names();
     test_dns_frames();
