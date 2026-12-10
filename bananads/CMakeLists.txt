@@ -335,6 +335,14 @@ target_link_libraries(bananads-menu-cjk-test PRIVATE pthread m)
 add_test(NAME menu-cjk COMMAND bananads-menu-cjk-test)
 set_tests_properties(menu-cjk PROPERTIES SKIP_RETURN_CODE 77)
 
+# Ask in the in-game menu (Y): BananaOS's banana-ask played by a shell script, the pages drawn and driven
+# (tests/menu_ask_test.c). Fonts: $BANANA_RNDS_FONTS (BananaLinux's ui/assets/rnds/fonts); 77 without.
+add_executable(bananads-menu-ask-test tests/menu_ask_test.c src/lang.c)
+target_include_directories(bananads-menu-ask-test PRIVATE src)
+target_link_libraries(bananads-menu-ask-test PRIVATE pthread m)
+add_test(NAME menu-ask COMMAND bananads-menu-ask-test)
+set_tests_properties(menu-ask PROPERTIES SKIP_RETURN_CODE 77)
+
 # BananaJIT's encoder against LLVM's assembler (runs on any host: it only encodes).
 add_executable(bananads-jit-encodings tests/jit_encodings.cpp)
 target_include_directories(bananads-jit-encodings PRIVATE jit)

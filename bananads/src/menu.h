@@ -62,6 +62,9 @@ typedef struct {
     const char* (*cheat_name)(void* ctx, int i);
     int (*cheat_get)(void* ctx, int i);
     void (*cheat_set)(void* ctx, int i, int on);
+    // Ask (BananaOS's banana-ask, Y on the main page): the game's two screens as the menu found them, top over bottom,
+    // a PNG at the DS's own size (256x384) written to path; 0: done. Unset: the questions go without a picture
+    int (*ask_shot)(void* ctx, const char* path);
 } bmenu_host;
 
 void bmenu_init(const bmenu_host* host);  // once, before the first bmenu_run

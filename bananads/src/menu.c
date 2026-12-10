@@ -28,6 +28,9 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#include <errno.h>
+#include <spawn.h>
+#include <sys/wait.h>
 #define STB_TRUETYPE_IMPLEMENTATION
 #define STBTT_STATIC
 #include "third_party/stb_truetype.h"
@@ -542,7 +545,8 @@ static int snd_on = 1;
 static void play(int id) { if (snd_on && snd_ok[id] && H.sound_play) H.sound_play(H.ctx, id); }
 
 /* ---------- state ---------- */
-enum { SC_MAIN, SC_SAVE, SC_LOAD, SC_SET, SC_QUIT, SC_OVERWRITE, SC_BUSY, SC_MIC, SC_RESTART, SC_CHEAT, SC_QUIT_NOSAVE, SC_KEYS };
+enum { SC_MAIN, SC_SAVE, SC_LOAD, SC_SET, SC_QUIT, SC_OVERWRITE, SC_BUSY, SC_MIC, SC_RESTART, SC_CHEAT, SC_QUIT_NOSAVE, SC_KEYS,
+       SC_ASK, SC_ASKKEY, SC_ASKANS };   /* Ask: its start page, its keyboard, the answer */
 static int enabled = -1, inited, open_, scr, sel_main, sel_slot, sel_set, dirty_top, dirty_bot;
 #define MAIN_BRI 6                                /* sel_main: the main page's Brightness row, under the tiles */
 static int main_col;                              /* the tiles' column the d-pad came down from (back up to it) */
@@ -804,7 +808,8 @@ static void draw_top(void) {
 
 /* ---------- bottom panel ---------- */
 typedef struct { int x0, y0, x1, y1; } rect;
-static rect R_TILE[6], R_SLOT[NSLOT], R_ROW[8], R_BAR[8], R_FOOT_L, R_FOOT_R, R_HEAD_B, R_DLG_B, R_DLG_A, R_DLG_X, R_UNDO, R_MBRI, R_MBRI_BAR, R_KEYS;
+static rect R_TILE[6], R_SLOT[NSLOT], R_ROW[8], R_BAR[8], R_FOOT_L, R_FOOT_R, R_HEAD_B, R_DLG_B, R_DLG_A, R_DLG_X, R_UNDO, R_MBRI, R_MBRI_BAR, R_KEYS,
+    R_ASKP, R_PX, R_PY, R_ANS;   /* Ask: the main page's pill; an Ask page's X and Y pills, its answer's text */
 static int in_rect(rect r, int x, int y) { return x >= r.x0 && x < r.x1 && y >= r.y0 && y < r.y1; }
 
 static void keycap(canvas *c, int x, int y, int sz, const char *k) {   /* the theme's light square with a button letter */
@@ -885,6 +890,276 @@ static void dialog3(canvas *c, const char *title, const char *body, const char *
 static void dialog(canvas *c, const char *title, const char *body, const char *no, const char *yes, int danger) {
     dialog3(c, title, body, no, yes, danger, 0);
 }
+/* ---------- Ask: questions about the game ("where do I go next?"), answered by a language model with the player's own
+ * key, as on BananaOS's game panel (its docs/ASK.md). BananaOS's banana-ask does the asking, with the card's
+ * banana/hints.conf; without it, or without that file, there is no Ask. Y (or its pill in the footer) on the main page.
+ * A question goes with the game's two screens (bmenu_host's ask_shot) and banana-ask keeps the conversation between
+ * questions, so Reply and More follow on from the answer. The game stays paused while the menu waits; closing the menu
+ * meanwhile lets the answer come in all the same ("The last answer") ---------- */
+#define ASK_DIR "/run/banana/ask-ds"
+#define ASK_ROWS 8
+#define ASK_NKEY 44                     /* 40 characters, Shift, Space, Delete, Ask */
+static const struct { const char *label, *ask; } ASK_PRESETS[5] = {
+    { "Where do I go next?", "Where should I go next? A nudge in the right direction, not a full walkthrough." },
+    { "How do I beat this boss?", "How do I beat the boss or enemy I'm fighting?" },
+    { "How do I solve this puzzle?", "How do I solve the puzzle I'm stuck on? Start with a hint." },
+    { "Where's the item I need?", "Where do I find the item, key or ability I need to get further?" },
+    { "Controls and moves", "What are the controls, and the moves or special attacks of the character I'm playing?" },
+};
+static const char *const ASK_MORE = "Tell me more: the full answer, step by step. Spoilers are fine.";
+static const char *const ASK_KEYS[4] = { "1234567890", "qwertyuiop", "asdfghjkl'", "zxcvbnm,.?" };
+static int ask_on = -1;                 /* banana-ask there and hints.conf usable (-1: not looked at yet) */
+static char ask_bin[256], ask_dir[256];   /* banana-ask; the conversation's folder (BANANADS_ASK_DIR: the tests) */
+static int ask_shot_on = 1, ask_new = 1, ask_sel, ask_page, ask_pages, ask_have, ask_follow, ask_key, ask_shift;
+static char ask_text[300];              /* the keyboard's question */
+static pthread_mutex_t ask_mu = PTHREAD_MUTEX_INITIALIZER;
+static int ask_state, ask_drawn;        /* 0 nothing asked, 1 asking, 2 answered, 3 failed (ask_mu); the one last drawn */
+static char ask_q[400], ask_label[160], ask_out[12000];   /* the question as sent, as shown; the answer or why none */
+static int ask_q_new;                   /* the question started a conversation (Retry asks it the same way) */
+static long long ask_t0, ask_tick_at;
+
+/* argv's program, its output into out; its exit status, -1 if it didn't run */
+static int ask_run(char *const argv[], char *out, size_t n) {
+    extern char **environ;
+    int fd[2]; out[0] = 0;
+    if (pipe(fd)) return -1;
+    posix_spawn_file_actions_t fa; posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, fd[1], 1); posix_spawn_file_actions_addclose(&fa, fd[0]);
+    pid_t pid; int r = posix_spawn(&pid, argv[0], &fa, 0, argv, environ);
+    posix_spawn_file_actions_destroy(&fa); close(fd[1]);
+    if (r) { close(fd[0]); return -1; }
+    size_t k = 0; char b[1024]; ssize_t got;
+    while ((got = read(fd[0], b, sizeof b)) != 0) {
+        if (got < 0) { if (errno == EINTR) continue; break; }
+        size_t m = (size_t)got; if (k + m > n - 1) m = n - 1 - k;
+        memcpy(out + k, b, m); k += m;
+    }
+    out[k] = 0; close(fd[0]);
+    while (k && (out[k - 1] == '\n' || out[k - 1] == ' ')) out[--k] = 0;
+    int st = 0; while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    return WIFEXITED(st) && WEXITSTATUS(st) != 127 ? WEXITSTATUS(st) : -1;
+}
+/* once a game: banana-ask there (BANANADS_ASK names another, the tests) and hints.conf with a key in it */
+static void ask_check(void) {
+    if (ask_on >= 0) return;
+    const char *e = getenv("BANANADS_ASK");
+    snprintf(ask_bin, sizeof ask_bin, "%s", e && *e ? e : "/usr/bin/banana-ask");
+    e = getenv("BANANADS_ASK_DIR");
+    snprintf(ask_dir, sizeof ask_dir, "%s", e && *e ? e : ASK_DIR);
+    ask_on = 0;
+    if (access(ask_bin, X_OK)) return;
+    char out[300], *argv[] = { ask_bin, (char *)"check", 0 };
+    ask_on = ask_run(argv, out, sizeof out) == 0;
+    if (ask_on && strstr(out, "screenshot=off")) ask_shot_on = 0;
+    mlog("[menu] Ask: %s\n", out[0] ? out : "banana-ask said nothing");
+}
+static struct { char *argv[20]; char png[300]; } AQ;
+static void *ask_worker(void *a) {
+    (void)a;
+    static char out[sizeof ask_out];
+    int st = ask_run(AQ.argv, out, sizeof out);
+    if (AQ.png[0]) unlink(AQ.png);   /* (taken for the question, not by the player) */
+    pthread_mutex_lock(&ask_mu);
+    if (st == 0 && out[0]) { snprintf(ask_out, sizeof ask_out, "%s", out); ask_state = 2; }
+    else { snprintf(ask_out, sizeof ask_out, "%s", st > 0 && out[0] ? out : "Ask couldn't run (banana-ask)."); ask_state = 3; }
+    pthread_mutex_unlock(&ask_mu);
+    mlog("[menu] Ask: %s after %lld ms\n", st == 0 ? "answered" : "no answer", now_ms() - ask_t0);
+    return 0;
+}
+static int ask_busy(void) { pthread_mutex_lock(&ask_mu); int b = ask_state == 1; pthread_mutex_unlock(&ask_mu); return b; }
+/* a question: fresh starts a new conversation (the game's first one always does); label is what the page shows of it */
+static void ask_send(const char *q, const char *label, int fresh) {
+    if (ask_busy() || !*q) { play(SND_BACK); return; }
+    snprintf(ask_q, sizeof ask_q, "%s", q); snprintf(ask_label, sizeof ask_label, "%s", label);
+    ask_q_new = fresh || ask_new;
+    mkdir("/run/banana", 0755); mkdir(ask_dir, 0700);
+    AQ.png[0] = 0;
+    if (ask_shot_on && H.ask_shot) {
+        snprintf(AQ.png, sizeof AQ.png, "%s/shot.png", ask_dir);
+        if (H.ask_shot(H.ctx, AQ.png)) AQ.png[0] = 0;
+    }
+    int n = 0;
+    AQ.argv[n++] = ask_bin; AQ.argv[n++] = (char *)"ask"; AQ.argv[n++] = (char *)"--dir"; AQ.argv[n++] = ask_dir;
+    if (ask_q_new) AQ.argv[n++] = (char *)"--new";
+    if (AQ.png[0]) { AQ.argv[n++] = (char *)"--png"; AQ.argv[n++] = AQ.png; }
+    AQ.argv[n++] = (char *)"--game"; AQ.argv[n++] = gtitle;
+    AQ.argv[n++] = (char *)"--system"; AQ.argv[n++] = (char *)"Nintendo DS";
+    AQ.argv[n++] = (char *)"--rom"; AQ.argv[n++] = rom;
+    AQ.argv[n++] = ask_q; AQ.argv[n] = 0;
+    pthread_mutex_lock(&ask_mu); ask_state = 1; ask_out[0] = 0; pthread_mutex_unlock(&ask_mu);
+    ask_new = 0; ask_have = 1; ask_page = 0; ask_t0 = ask_tick_at = now_ms();
+    pthread_t t;
+    if (pthread_create(&t, 0, ask_worker, 0)) {
+        pthread_mutex_lock(&ask_mu); ask_state = 3; snprintf(ask_out, sizeof ask_out, "Ask couldn't start."); pthread_mutex_unlock(&ask_mu);
+    } else pthread_detach(t);
+    mlog("[menu] Ask: \"%.40s\"%s%s\n", label, ask_q_new ? ", a new conversation" : "", AQ.png[0] ? ", with the screens" : "");
+    scr = SC_ASKANS; play(SND_SELECT); dirty_bot = 1;
+}
+static void ask_open(void) {
+    if (ask_on != 1) return;
+    scr = SC_ASK; ask_sel = 0; play(SND_SELECT); dirty_bot = 1;
+}
+static int ask_nrows(void) { return ask_have ? ASK_ROWS : ASK_ROWS - 1; }
+static void ask_keyboard(int follow) { ask_follow = follow; ask_text[0] = 0; ask_key = 11; ask_shift = 1; scr = SC_ASKKEY; play(SND_SELECT); dirty_bot = 1; }
+static void ask_pick(void) {            /* A on the start page */
+    if (ask_sel < 5) ask_send(ASK_PRESETS[ask_sel].ask, ASK_PRESETS[ask_sel].label, 1);
+    else if (ask_sel == 5) ask_keyboard(0);
+    else if (ask_sel == 6) { ask_shot_on = !ask_shot_on; play(SND_MOVE); dirty_bot = 1; }
+    else { scr = SC_ASKANS; play(SND_SELECT); dirty_bot = 1; }
+}
+/* the keyboard's key k typed: a character, Shift, Space, Delete or Ask */
+static void ask_type(int k) {
+    size_t n = strlen(ask_text);
+    if (k < 40) {
+        char ch = ASK_KEYS[k / 10][k % 10];
+        if (ask_shift && ch >= 'a' && ch <= 'z') ch -= 32;
+        if (n + 1 < sizeof ask_text) { ask_text[n] = ch; ask_text[n + 1] = 0; }
+        ask_shift = 0;
+    } else if (k == 40) ask_shift = !ask_shift;
+    else if (k == 41) { if (n && ask_text[n - 1] != ' ' && n + 1 < sizeof ask_text) { ask_text[n] = ' '; ask_text[n + 1] = 0; } }
+    else if (k == 42) { if (n) ask_text[n - 1] = 0; if (!ask_text[0]) ask_shift = 1; }
+    else if (k == 43) { if (ask_text[0]) ask_send(ask_text, ask_text, !ask_follow); else play(SND_BACK); return; }
+    play(SND_MOVE); dirty_bot = 1;
+}
+static void ask_more(void) {            /* X on the answer: the full answer, or the question again after a failure */
+    if (ask_busy() || !ask_have) return;
+    pthread_mutex_lock(&ask_mu); int st = ask_state; pthread_mutex_unlock(&ask_mu);
+    if (st == 3) { char q[sizeof ask_q], l[sizeof ask_label]; snprintf(q, sizeof q, "%s", ask_q); snprintf(l, sizeof l, "%s", ask_label); ask_send(q, l, ask_q_new); }
+    else ask_send(ASK_MORE, "Tell me more", 0);
+}
+/* the keyboard's rows: 10 keys each, then Shift (2 wide), Space (4), Delete (2), Ask (2) */
+static void ask_key_rect(int k, int x0, int x1, int y0, int *rx0, int *ry0, int *rx1, int *ry1, canvas *c) {
+    int gap = S(6), kh = S(46), uw = (x1 - x0 - 9 * gap) / 10, r = k < 40 ? k / 10 : 4, col, span = 1;
+    if (k < 40) col = k % 10; else { static const int at[4] = { 0, 2, 6, 8 }, w[4] = { 2, 4, 2, 2 }; col = at[k - 40]; span = w[k - 40]; }
+    *rx0 = x0 + col * (uw + gap); *rx1 = *rx0 + span * uw + (span - 1) * gap;
+    *ry0 = y0 + r * (kh + gap); *ry1 = *ry0 + kh;
+}
+static rect R_KEY[ASK_NKEY];
+static void ask_key_nav(int dx, int dy) {
+    int k = ask_key, r = k < 40 ? k / 10 : 4, col = k < 40 ? k % 10 : (int[]){ 0, 2, 6, 8 }[k - 40];
+    if (dx) {
+        if (r < 4) col = (col + dx + 10) % 10;
+        else { int i = k - 40; i = (i + dx + 4) % 4; ask_key = 40 + i; play(SND_MOVE); dirty_bot = 1; return; }
+    }
+    if (dy) { r += dy; if (r < 0) r = 4; if (r > 4) r = 0; }
+    if (r < 4) ask_key = r * 10 + col;
+    else ask_key = col < 2 ? 40 : col < 6 ? 41 : col < 8 ? 42 : 43;
+    play(SND_MOVE); dirty_bot = 1;
+}
+/* the answer in lines that fit maxw: each line's start and length in t; returns the count */
+static int ask_wrap(font *F, const char *t, float px, float maxw, int *st, int *ln, int max) {
+    int n = 0; const char *p = t;
+    char tmp[600];
+    while (*p && n < max) {
+        const char *e = strchr(p, '\n'); if (!e) e = p + strlen(p);
+        const char *ls = p;
+        if (ls == e) { st[n] = (int)(ls - t); ln[n++] = 0; p = *e ? e + 1 : e; continue; }   /* an empty line: a gap */
+        while (ls < e && n < max) {
+            const char *best = 0, *q = ls;
+            while (q <= e) {
+                const char *w = q; while (w < e && *w != ' ') w++;   /* the next word's end */
+                size_t k = (size_t)(w - ls); if (k >= sizeof tmp) break;
+                memcpy(tmp, ls, k); tmp[k] = 0;
+                if (text_w_raw(F, tmp, px, 1 << 20) > maxw) break;
+                best = w; if (w >= e) break; q = w + 1;
+            }
+            if (!best) {   /* a word longer than the line: as much of it as fits */
+                const char *w = ls; int cps = 0; while (w < e) { const char *s2 = w; utf8_next(&s2); cps++;
+                    size_t k = (size_t)(s2 - ls); if (k >= sizeof tmp) break; memcpy(tmp, ls, k); tmp[k] = 0;
+                    if (cps > 1 && text_w_raw(F, tmp, px, 1 << 20) > maxw) break; w = s2; }
+                best = w > ls ? w : e;
+            }
+            st[n] = (int)(ls - t); ln[n++] = (int)(best - ls);
+            ls = best; while (ls < e && *ls == ' ') ls++;
+        }
+        p = *e ? e + 1 : e;
+    }
+    return n;
+}
+static void draw_ask(canvas *c, int s, int gx0, int gx1, int gy0, int gy1) {
+    int bw = S(3) < 2 ? 2 : S(3);
+    pthread_mutex_lock(&ask_mu); int st = ask_state; pthread_mutex_unlock(&ask_mu);
+    ask_drawn = st;
+    if (s == SC_ASK) {
+        draw_header(c, "Ask", gtitle, 1);
+        int nr = ask_nrows(), rh = S(36), gap = S(6), y = gy0;
+        for (int r = 0; r < nr; r++, y += rh + gap) {
+            int sel = r == ask_sel;
+            R_ROW[r] = (rect){ gx0, y, gx1, y + rh };
+            box(c, gx0, y, gx1, y + rh, S(10), bw, sel ? C_LIGHT : C_LINE, sel ? C_BLUE : C_PANEL);
+            const char *lab = r < 5 ? ASK_PRESETS[r].label : r == 5 ? "Type a question..." : r == 6 ? "Screenshot" : "The last answer";
+            mq_pick = sel; text(c, &F_MED, lab, gx0 + S(16), y + (rh - S(19)) / 2.0f - S(1), S(19), sel ? C_ONSEL : C_LIGHT, gx1 - gx0 - S(140), 0); mq_pick = 0;
+            const char *right = r == 6 ? (ask_shot_on ? "On" : "Off") : r == 7 && st == 1 ? "asking..." : "";
+            if (*right) text(c, &F_MED, right, gx1 - S(16), y + (rh - S(19)) / 2.0f - S(1), S(19), sel ? C_ONSEL : C_CYAN, 0, 2);
+        }
+    } else if (s == SC_ASKKEY) {
+        draw_header(c, "Ask", ask_follow ? "a reply to the answer" : "your question", 1);
+        int fh = S(48);
+        box(c, gx0, gy0, gx1, gy0 + fh, S(10), bw, C_LIGHT, C_DARK);
+        float px = S(19), maxw = gx1 - gx0 - S(32);
+        if (!ask_text[0]) text(c, &F_REG, "Type with the keys below, then Ask", gx0 + S(16), gy0 + (fh - px) / 2 - S(1), px, C_DIM, maxw, 0);
+        else {
+            char shown[sizeof ask_text + 2]; snprintf(shown, sizeof shown, "%s_", ask_text);
+            const char *p = shown;   /* the end of it, when it's longer than the field */
+            while (*p && text_w_raw(&F_REG, p, px, 1 << 20) > maxw) utf8_next(&p);
+            text_raw(c, &F_REG, p, gx0 + S(16), gy0 + (fh - px) / 2 - S(1), px, C_LIGHT, 0, 0);
+        }
+        int ky0 = gy0 + fh + S(12);
+        for (int k = 0; k < ASK_NKEY; k++) {
+            int x0, y0, x1, y1; ask_key_rect(k, gx0, gx1, ky0, &x0, &y0, &x1, &y1, c);
+            R_KEY[k] = (rect){ x0, y0, x1, y1 };
+            int sel = k == ask_key, on = k == 40 && ask_shift;
+            box(c, x0, y0, x1, y1, S(8), bw, sel ? C_LIGHT : on ? C_CYAN : C_LINE, sel ? C_BLUE : k == 43 ? C_TEAL : C_PANEL);
+            char l[8] = ""; const char *lab = l;
+            if (k < 40) { l[0] = ASK_KEYS[k / 10][k % 10]; if (ask_shift && l[0] >= 'a' && l[0] <= 'z') l[0] -= 32; l[1] = 0; }
+            else lab = k == 40 ? "Shift" : k == 41 ? "Space" : k == 42 ? "Delete" : "Ask";
+            uint32_t fg = sel ? C_ONSEL : k == 43 ? C_LIGHT : C_LIGHT;
+            if (k < 40) text_raw(c, &F_MED, lab, (x0 + x1) / 2.0f, y0 + (y1 - y0 - S(20)) / 2.0f - S(1), S(20), fg, 0, 1);
+            else text(c, &F_MED, lab, (x0 + x1) / 2.0f, y0 + (y1 - y0 - S(18)) / 2.0f - S(1), S(18), fg, x1 - x0 - S(8), 1);
+        }
+    } else {
+        draw_header(c, "Ask", ask_label, 1);
+        R_ANS = (rect){ gx0, gy0, gx1, gy1 };
+        box(c, gx0, gy0, gx1, gy1, S(12), bw, C_LINE, C_PANEL);
+        if (st == 1) {
+            char sec[48]; snprintf(sec, sizeof sec, "%lld s", (now_ms() - ask_t0) / 1000);
+            text(c, &F_MED, "Asking...", c->w / 2.0f, gy0 + S(110), S(26), C_LIGHT, 0, 1);
+            text_raw(c, &F_MED, sec, c->w / 2.0f, gy0 + S(152), S(22), C_CYAN, 0, 1);
+            text(c, &F_REG, "The game stays paused. B goes back; the answer comes in all the same.", c->w / 2.0f, gy0 + S(204), S(15), C_GREY, gx1 - gx0 - S(40), 1);
+            ask_pages = 1;
+            return;
+        }
+        static int ls[400], ll[400];
+        pthread_mutex_lock(&ask_mu);
+        static char t[sizeof ask_out]; snprintf(t, sizeof t, "%s", ask_out);
+        pthread_mutex_unlock(&ask_mu);
+        float px = S(18); int lh = S(26), top = gy0 + S(14), per = (gy1 - S(30) - top) / lh;
+        int n = ask_wrap(&F_REG, t, px, gx1 - gx0 - S(32), ls, ll, 400);
+        if (per < 1) per = 1;
+        ask_pages = n ? (n + per - 1) / per : 1;
+        if (ask_page >= ask_pages) ask_page = ask_pages - 1;
+        if (st == 3) { text(c, &F_MED, "No answer", gx0 + S(16), top, S(19), C_REDL, 0, 0); top += lh + S(4); }
+        for (int i = ask_page * per, k = 0; i < n && k < per - (st == 3); i++, k++) {
+            char line[600]; int m = ll[i] < (int)sizeof line - 1 ? ll[i] : (int)sizeof line - 1;
+            memcpy(line, t + ls[i], (size_t)m); line[m] = 0;
+            int sites = !strncmp(line, "Sites: ", 7);
+            text_raw(c, &F_REG, line, gx0 + S(16), top + k * lh, px, st == 3 ? C_BODY : sites ? C_GREY : C_LIGHT, 0, 0);
+        }
+        if (ask_pages > 1) {
+            char pg[40]; snprintf(pg, sizeof pg, "%d / %d", ask_page + 1, ask_pages);
+            text_raw(c, &F_REG, pg, gx1 - S(14), gy1 - S(26), S(14), C_GREY, 0, 2);
+            text(c, &F_REG, "up / down: pages", gx0 + S(16), gy1 - S(26), S(14), C_GREY, 0, 0);
+        }
+    }
+}
+/* the loop's look at the question in flight: the seconds while it waits, the answer when it comes */
+static void ask_tick(void) {
+    if (scr != SC_ASK && scr != SC_ASKANS) return;
+    pthread_mutex_lock(&ask_mu); int st = ask_state; pthread_mutex_unlock(&ask_mu);
+    if (st != ask_drawn) { dirty_bot = 1; if (st >= 2 && scr == SC_ASKANS) play(SND_SELECT); }
+    else if (st == 1 && scr == SC_ASKANS && now_ms() - ask_tick_at >= 1000) { ask_tick_at = now_ms(); dirty_bot = 1; }
+}
+
 static void draw_bottom(void) {
     canvas *c = &CV[1];
     dots(c, 0, 0, c->w, c->h, C_BG, C_DOT);
@@ -898,7 +1173,8 @@ static void draw_bottom(void) {
         text(c, &F_REG, "One moment...", c->w / 2.0f, y0 + S(86), S(17), C_GREY, 0, 1);
         return;
     }
-    if (s == SC_MAIN) {
+    if (s == SC_ASK || s == SC_ASKKEY || s == SC_ASKANS) draw_ask(c, s, gx0, gx1, gy0, gy1);
+    else if (s == SC_MAIN) {
         char sub[120]; snprintf(sub, sizeof sub, "%s", gtitle);
         draw_header(c, "Paused", sub, 0);
         int rh = S(54), gap = S(12), ty1 = gy1 - rh - S(10), tw = (gx1 - gx0 - 2 * gap) / 3, th = (ty1 - gy0 - gap) / 2;
@@ -1089,7 +1365,11 @@ static void draw_bottom(void) {
     else if (s == SC_CHEAT) al = H.cheat_count(H.ctx) ? (H.cheat_get(H.ctx, sel_cheat) ? "Turn off" : "Turn on") : "Back";
     else if (s == SC_MIC) al = "Blow for 3 s";
     else if (s == SC_KEYS) al = "OK";
+    else if (s == SC_ASK) al = ask_sel < 5 ? "Ask" : ask_sel == 5 ? "Type" : ask_sel == 6 ? "Switch" : "Show";
+    else if (s == SC_ASKKEY) al = "Type";
+    else if (s == SC_ASKANS) al = ask_drawn == 3 ? "Back" : "Reply";
     if (s == SC_MAIN) mid = "D-pad or tap";
+    else if (s == SC_ASKKEY) mid = "START asks";
     /* the translator, where the menu's language shows (the file's translated-by: "简体中文 · Majirefy") */
     char credit[160];
     if (s == SC_SET && lang_active() && *lang_by()) {
@@ -1097,12 +1377,19 @@ static void draw_bottom(void) {
     }
     R_FOOT_L = pill(c, S(20), fy, 0, "B", bl, C_LIGHT, C_LIGHT, C_DARK);
     R_FOOT_R = pill(c, c->w - S(20), fy, 1, "A", al, C_CYAN, C_CYAN, C_DARK);
-    R_UNDO = R_KEYS = (rect){ 0, 0, 0, 0 };
+    R_UNDO = R_KEYS = R_ASKP = R_PX = R_PY = (rect){ 0, 0, 0, 0 };
     if (s == SC_LOAD && undo_ok) R_UNDO = pill(c, R_FOOT_R.x0 - S(12), fy, 1, "Y", "Undo last load", C_GREY, C_LIGHT, C_PILLBG);
     else {
+        /* the main page: Hotkeys, Ask and Select, left to right; an Ask page's own pills */
+        int right = R_FOOT_R.x0;
+        if (s == SC_MAIN && ask_on == 1) { R_ASKP = pill(c, right - S(12), fy, 1, "Y", "Ask", C_GREY, C_LIGHT, C_PILLBG); right = R_ASKP.x0; }
         int keys = s == SC_MAIN && H.hotkey;
-        if (keys) R_KEYS = pill(c, R_FOOT_R.x0 - S(12), fy, 1, "X", "Hotkeys", C_GREY, C_LIGHT, C_PILLBG);
-        if (*mid) text(c, &F_REG, mid, keys ? (R_FOOT_L.x1 + R_KEYS.x0) / 2.0f : c->w / 2.0f, fy + S(11), S(15), C_GREY, 0, 1);
+        if (keys) { R_KEYS = pill(c, right - S(12), fy, 1, "X", "Hotkeys", C_GREY, C_LIGHT, C_PILLBG); right = R_KEYS.x0; }
+        if (s == SC_ASKKEY) { R_PY = pill(c, right - S(12), fy, 1, "Y", "Delete", C_GREY, C_LIGHT, C_PILLBG); right = R_PY.x0; }
+        if (s == SC_ASKANS && ask_drawn >= 2) { R_PX = pill(c, right - S(12), fy, 1, "X", ask_drawn == 3 ? "Retry" : "More", C_GREY, C_LIGHT, C_PILLBG); right = R_PX.x0; }
+        /* (the hint between the pills, when there's room for it) */
+        if (*mid && text_w(&F_REG, mid, S(15), 99) + S(16) <= right - R_FOOT_L.x1)
+            text(c, &F_REG, mid, (R_FOOT_L.x1 + right) / 2.0f, fy + S(11), S(15), C_GREY, 0, 1);
     }
     if (scr == SC_OVERWRITE) {
         char t[64]; snprintf(t, sizeof t, "Replace slot %d?", sel_slot + 1);
@@ -1210,6 +1497,12 @@ static void activate(void) {
         play(SND_SELECT); close_menu(); H.quit_nosave(H.ctx);
         break;
     case SC_KEYS: play(SND_BACK); scr = SC_MAIN; dirty_bot = 1; break;
+    case SC_ASK: ask_pick(); break;
+    case SC_ASKKEY: ask_type(ask_key); break;
+    case SC_ASKANS:   /* Reply: a question that follows on from the answer (after a failure: back to the start page) */
+        if (ask_busy()) break;
+        if (ask_drawn == 3 || !ask_have) { play(SND_BACK); scr = SC_ASK; dirty_bot = 1; } else ask_keyboard(1);
+        break;
     }
 }
 static void keys_open(void) { if (!H.hotkey) return; make_keys(); scr = SC_KEYS; play(SND_SELECT); dirty_bot = 1; }
@@ -1225,6 +1518,8 @@ static void back(void) {
     case SC_QUIT: case SC_RESTART: scr = SC_MAIN; dirty_bot = 1; break;
     case SC_QUIT_NOSAVE: scr = SC_QUIT; dirty_bot = 1; break;
     case SC_MIC: case SC_CHEAT: scr = SC_SET; dirty_bot = 1; break;
+    case SC_ASKKEY: scr = ask_follow ? SC_ASKANS : SC_ASK; dirty_bot = 1; break;
+    case SC_ASKANS: scr = SC_ASK; dirty_bot = 1; break;
     default: scr = SC_MAIN; dirty_top = dirty_bot = 1; break;
     }
 }
@@ -1259,6 +1554,13 @@ static void nav(int dx, int dy) {
     } else if (scr == SC_SET) {
         if (dy) { int n = sel_set + dy; if (n >= 0 && n < nrows) { sel_set = n; moved = 1; } }
         if (dx) { adjust(dx); return; }
+    } else if (scr == SC_ASK) {
+        if (dy) { int n = ask_sel + dy; if (n >= 0 && n < ask_nrows()) { ask_sel = n; moved = 1; } }
+        if (dx && ask_sel == 6) { ask_shot_on = !ask_shot_on; moved = 1; }
+    } else if (scr == SC_ASKKEY) { ask_key_nav(dx, dy); return;
+    } else if (scr == SC_ASKANS) {   /* up / down (or left / right): the answer's pages */
+        int n = ask_page + dy + dx;
+        if (n >= 0 && n < ask_pages && n != ask_page) { ask_page = n; moved = 1; }
     } else if (scr == SC_CHEAT) {
         int n = H.cheat_count(H.ctx), m = sel_cheat + dy + dx * CHEAT_ROWS;
         if (m < 0) m = 0; if (m > n - 1) m = n - 1;
@@ -1276,9 +1578,23 @@ static void tap(int px, int py) {               /* a touch-down on the bottom pa
     if (in_rect(R_HEAD_B, px, py) || in_rect(R_FOOT_L, px, py)) { back(); return; }
     if (in_rect(R_FOOT_R, px, py)) { activate(); return; }
     if (scr == SC_LOAD && undo_ok && in_rect(R_UNDO, px, py)) { do_load(-1); return; }
+    if (scr == SC_ASK) {
+        for (int r = 0; r < ask_nrows(); r++) if (in_rect(R_ROW[r], px, py)) { ask_sel = r; dirty_bot = 1; ask_pick(); return; }
+    } else if (scr == SC_ASKKEY) {
+        if (in_rect(R_PY, px, py)) { ask_type(42); return; }
+        for (int k = 0; k < ASK_NKEY; k++) if (in_rect(R_KEY[k], px, py)) { ask_key = k; ask_type(k); return; }
+    } else if (scr == SC_ASKANS) {
+        if (in_rect(R_PX, px, py)) { ask_more(); return; }
+        if (in_rect(R_ANS, px, py)) {   /* the text's top half: the page before; its bottom half: the next */
+            int n = ask_page + (py < (R_ANS.y0 + R_ANS.y1) / 2 ? -1 : 1);
+            if (n >= 0 && n < ask_pages) { ask_page = n; play(SND_MOVE); dirty_bot = 1; }
+        }
+        return;
+    }
     if (scr == SC_MAIN) {
         for (int i = 0; i < 6; i++) if (in_rect(R_TILE[i], px, py)) { sel_main = i; dirty_bot = 1; activate(); return; }
         if (in_rect(R_KEYS, px, py)) { keys_open(); return; }
+        if (in_rect(R_ASKP, px, py)) { ask_open(); return; }
         if (in_rect(R_MBRI, px, py)) {
             if (sel_main != MAIN_BRI) { if (sel_main >= 3) main_col = sel_main - 3; sel_main = MAIN_BRI; }
             if (in_rect(R_MBRI_BAR, px, py)) bri_set(bar_value(R_MBRI_BAR, px, &CV[1]));
@@ -1319,12 +1635,19 @@ static void handle(const bmenu_ev *e) {
     if (!e->down) { if (b == BM_UP || b == BM_DOWN || b == BM_LEFT || b == BM_RIGHT) held_dir = 0; return; }
     boost(400);
     if (scr == SC_BUSY) return;
-    if (b == BM_MENU || b == BM_START) { play(SND_BACK); close_menu(); }
+    if (b == BM_START && scr == SC_ASKKEY) ask_type(43);   /* (the keyboard's START asks) */
+    else if (b == BM_MENU || b == BM_START) { play(SND_BACK); close_menu(); }
     else if (b == BM_A) activate();
     else if (b == BM_B) back();
     else if (b == BM_Y && scr == SC_LOAD && undo_ok) do_load(-1);
     else if (b == BM_X && scr == SC_QUIT) quit_nosave_ask();
     else if (b == BM_X && scr == SC_MAIN) keys_open();
+    else if (b == BM_Y && scr == SC_MAIN) ask_open();
+    else if (b == BM_Y && scr == SC_ASKKEY) ask_type(42);
+    else if (b == BM_X && scr == SC_ASKKEY) ask_type(41);
+    else if (b == BM_L && scr == SC_ASKKEY) ask_type(40);
+    else if (b == BM_X && scr == SC_ASKANS) ask_more();
+    else if ((b == BM_L || b == BM_R) && scr == SC_ASKANS) nav(b == BM_L ? -1 : 1, 0);
     else if (b == BM_UP) dir_press(0, -1); else if (b == BM_DOWN) dir_press(0, 1);
     else if (b == BM_LEFT) dir_press(-1, 0); else if (b == BM_RIGHT) dir_press(1, 0);
     else if (b == BM_L && scr == SC_SET) adjust(-1); else if (b == BM_R && scr == SC_SET) adjust(1);
@@ -1339,6 +1662,7 @@ int bmenu_run(int start) {
     if (!setup()) return 0;
     snd_on = banana_menu_sounds();
     if (!gbase[0]) game_info();
+    ask_check();
     mlog("[menu] open\n");
     boost(800);
     open_ = 1; scr = SC_MAIN; sel_main = 0; held_dir = 0;
@@ -1373,6 +1697,7 @@ int bmenu_run(int start) {
          * had no achievements on its top screen until it was opened again. Looked at twice a second while open. */
         { static long long rt; if (now_ms() - rt >= 500) { rt = now_ms(); unsigned u = 0, t = 0; int has = ra_progress(&u, &t) && t;
             if (has != ra_has || (has && u != ra_un)) { load_recent(); dirty_top = 1; } } }
+        if (open_) ask_tick();
         if (open_) redraw();
         usleep(8000);
     }
