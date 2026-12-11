@@ -57,11 +57,15 @@ static long long now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC
 #define C_BORDER  0x4a443f
 #define C_LIGHT   0xf1ede2
 #define C_GREY    0xa39d8e
-#define C_BLUE    0xf0b429      /* the selected tile's plate: banana yellow (dark text on it, C_ONSEL) */
-#define C_CYAN    0xffe68a      /* the accent text: light banana */
+/* the accent: BananaOS's Settings > Accent colour and Text on accent, in the theme's own shade when it has one
+ * (accent_load); banana yellow when there is no settings.conf */
+static uint32_t ac_base = 0xf0b429, ac_light = 0xffe68a, ac_on = 0x17161c, ac_onsub = 0x3a2e14, ac_barlow = 0xc9921f;
+#define C_BLUE    ac_base       /* the selected tile's plate (the accent: banana yellow unless BananaOS's is another) */
+#define C_CYAN    ac_light      /* the accent text: its light shade */
 #define C_DARK    0x17161c
-#define C_ONSEL   0x17161c      /* text and icons on the yellow plate */
-#define C_ONSELSUB 0x3a2e14
+#define C_ONSEL   ac_on         /* text and icons on the plate: dark or light, whichever reads (Text on accent) */
+#define C_ONSELSUB ac_onsub     /* a plate's second line */
+#define C_BARLOW  ac_barlow     /* a level bar's unlit segments on the plate */
 #define C_RED     0xa3283a
 #define C_REDL    0xff8a96
 #define C_REDDIM  0x6b2a33
@@ -564,7 +568,141 @@ static void make_rows(void) {
     for (int i = 0; i < n && nrows < 8; i++) rows[nrows++] = ROW_OPT + i;
 }
 
+/* ---------- the accent, as BananaOS's banana-ui works it out (its ui/src/theme.cpp applyTheme and ui/rnds' setAccent,
+ * inkOn, subInkOn): settings.conf's accent (yellow, orange, blue, red, green, purple, pink), a user theme's own shade
+ * of it ("accent", "accent.base", or "accents": { "<name>": ... }) and accent_text (auto, dark, light). Before, the
+ * menu and the pop-ups were banana yellow whatever the player had picked ---------- */
+static const struct { const char *name; uint32_t base, light, low; } ACCENTS[] = {
+    { "yellow", 0xf0b429, 0xffe68a, 0xc98f12 }, { "orange", 0xf0832c, 0xffd0a6, 0xc96616 },
+    { "blue", 0x4a9fe0, 0xb7e1ff, 0x2f7fc0 },   { "red", 0xe8574d, 0xffb8b0, 0xc23b32 },
+    { "green", 0x56bf6b, 0xbff0c8, 0x3d9a52 },  { "purple", 0xa07ae6, 0xddd0ff, 0x7f58c4 },
+    { "pink", 0xec6fa8, 0xffc6e0, 0xc9508a } };
+static uint32_t cmix(uint32_t a, uint32_t b, float t) {   /* RGB, t of the way from a to b */
+    uint32_t o = 0;
+    for (int sh = 0; sh <= 16; sh += 8) { float x = (a >> sh) & 255, y = (b >> sh) & 255; o |= (uint32_t)(x + (y - x) * t + 0.5f) << sh; }
+    return o;
+}
+static float rel_lum(uint32_t c) {
+    float v[3];
+    for (int i = 0; i < 3; i++) { float x = ((c >> (16 - 8 * i)) & 255) / 255.0f; v[i] = x <= 0.03928f ? x / 12.92f : powf((x + 0.055f) / 1.055f, 2.4f); }
+    return 0.2126f * v[0] + 0.7152f * v[1] + 0.0722f * v[2];
+}
+static float contrast(uint32_t a, uint32_t b) { float x = rel_lum(a), y = rel_lum(b); return (fmaxf(x, y) + 0.05f) / (fminf(x, y) + 0.05f); }
+/* "#rgb", "#rrggbb", "#rrggbbaa" -> 0xRRGGBB */
+static int parse_color(const char *v, uint32_t *out) {
+    if (!v || v[0] != '#') return 0;
+    char h[9]; size_t n = strlen(v + 1);
+    for (size_t i = 0; i < n; i++) if (!((v[1 + i] >= '0' && v[1 + i] <= '9') || ((v[1 + i] | 32) >= 'a' && (v[1 + i] | 32) <= 'f'))) return 0;
+    if (n == 3) { h[0] = h[1] = v[1]; h[2] = h[3] = v[2]; h[4] = h[5] = v[3]; h[6] = 0; }
+    else if (n == 6 || n == 8) { memcpy(h, v + 1, 6); h[6] = 0; }
+    else return 0;
+    *out = (uint32_t)strtoul(h, 0, 16);
+    return 1;
+}
+/* a theme file's strings, flattened as banana-ui reads them ("accents.blue", "accent.base"): JSON with comments of
+ * both kinds (line and block) */
+typedef struct { char key[64], val[64]; } tkv;
+static int tj_ws(const char **p) {
+    for (;;) {
+        while (**p == ' ' || **p == '\t' || **p == '\n' || **p == '\r' || **p == ',' || **p == ':') (*p)++;
+        if ((*p)[0] == '/' && (*p)[1] == '/') { while (**p && **p != '\n') (*p)++; continue; }
+        if ((*p)[0] == '/' && (*p)[1] == '*') { const char *e = strstr(*p + 2, "*" "/"); *p = e ? e + 2 : *p + strlen(*p); continue; }
+        return **p;
+    }
+}
+static void tj_str(const char **p, char *out, size_t n) {   /* at a '"': the string, escapes taken as the next character */
+    size_t k = 0; (*p)++;
+    while (**p && **p != '"') { if (**p == '\\' && (*p)[1]) (*p)++; if (k + 1 < n) out[k++] = **p; (*p)++; }
+    out[k] = 0; if (**p == '"') (*p)++;
+}
+static void tj_value(const char **p, const char *path, tkv *kv, int *nkv, int max, int depth);
+static void tj_object(const char **p, const char *path, tkv *kv, int *nkv, int max, int depth) {
+    (*p)++;   /* '{' */
+    while (tj_ws(p) && **p != '}') {
+        if (**p != '"') { (*p)++; continue; }
+        char k[64], full[64]; tj_str(p, k, sizeof k);
+        snprintf(full, sizeof full, "%s%s%s", path, *path ? "." : "", k);
+        tj_ws(p); tj_value(p, full, kv, nkv, max, depth + 1);
+    }
+    if (**p == '}') (*p)++;
+}
+static void tj_value(const char **p, const char *path, tkv *kv, int *nkv, int max, int depth) {
+    if (depth > 8) { *p += strlen(*p); return; }
+    if (**p == '{') tj_object(p, path, kv, nkv, max, depth);
+    else if (**p == '"') { char v[64]; tj_str(p, v, sizeof v); if (*nkv < max) { snprintf(kv[*nkv].key, sizeof kv[0].key, "%s", path); snprintf(kv[*nkv].val, sizeof kv[0].val, "%s", v); (*nkv)++; } }
+    else if (**p == '[') { int d = 0; do { if (**p == '[') d++; else if (**p == ']') d--; else if (**p == '"') { char t[64]; tj_str(p, t, sizeof t); continue; } (*p)++; } while (**p && d > 0); }
+    else while (**p && **p != ',' && **p != '}' && **p != '\n') (*p)++;   /* a number, true, false, null */
+}
+/* key's value, or 0 */
+static const char *tkv_get(const tkv *kv, int n, const char *key) { for (int i = 0; i < n; i++) if (!strcmp(kv[i].key, key)) return kv[i].val; return 0; }
+/* a key's value in settings.conf ("key = value" lines), into out ("" when it isn't there) */
+static void conf_get(const char *path, const char *key, char *out, size_t n) {
+    out[0] = 0;
+    FILE *f = fopen(path, "r"); if (!f) return;
+    char line[512]; size_t kl = strlen(key);
+    while (fgets(line, sizeof line, f)) {
+        char *l = line; while (*l == ' ' || *l == '\t') l++;
+        if (strncmp(l, key, kl) || (l[kl] != ' ' && l[kl] != '\t' && l[kl] != '=')) continue;
+        l += kl; while (*l == ' ' || *l == '\t') l++;
+        if (*l != '=') continue;
+        l++; while (*l == ' ' || *l == '\t') l++;
+        size_t m = strcspn(l, "\r\n"); while (m && (l[m - 1] == ' ' || l[m - 1] == '\t')) m--;
+        snprintf(out, n, "%.*s", (int)m, l);
+    }
+    fclose(f);
+}
+static pthread_once_t accent_once = PTHREAD_ONCE_INIT;
+static void accent_load(void) {
+    const char *conf = getenv("BANANA_SETTINGS"); if (!conf || !*conf) conf = "/data/banana/settings.conf";
+    char name[32], text_mode[16], theme[200];
+    conf_get(conf, "accent", name, sizeof name);
+    conf_get(conf, "accent_text", text_mode, sizeof text_mode);
+    conf_get(conf, "theme", theme, sizeof theme);
+    if (!name[0] && !theme[0]) return;   /* no settings.conf (or nothing in it): the yellow as it was */
+    if (!name[0]) snprintf(name, sizeof name, "yellow");
+    int k = 0; for (int i = 0; i < (int)(sizeof ACCENTS / sizeof ACCENTS[0]); i++) if (!strcmp(name, ACCENTS[i].name)) k = i;
+    uint32_t base = ACCENTS[k].base, light = ACCENTS[k].light, low = ACCENTS[k].low;
+    int themed = 0;
+    /* a user theme ("user:<name>": the card's banana/themes, then the image's; "file:<path>") may have its own */
+    char path[400] = "";
+    if (!strncmp(theme, "user:", 5)) {
+        const char *dir = getenv("BANANA_THEMES");
+        if (dir && *dir) snprintf(path, sizeof path, "%s/%s.json", dir, theme + 5);
+        else {   /* (beside settings.conf: banana/themes) */
+            const char *sl = strrchr(conf, '/');
+            snprintf(path, sizeof path, "%.*s/themes/%s.json", sl ? (int)(sl - conf) : 1, sl ? conf : ".", theme + 5);
+        }
+        if (access(path, R_OK)) snprintf(path, sizeof path, "/usr/share/banana/themes/%s.json", theme + 5);
+    } else if (!strncmp(theme, "file:", 5)) snprintf(path, sizeof path, "%s", theme + 5);
+    FILE *f = path[0] ? fopen(path, "rb") : 0;
+    if (f) {
+        static char buf[256 << 10]; size_t n = fread(buf, 1, sizeof buf - 1, f); buf[n] = 0; fclose(f);
+        static tkv kv[256]; int nkv = 0; const char *p = buf;
+        if (tj_ws(&p) == '{') tj_object(&p, "", kv, &nkv, 256, 0);
+        uint32_t c, v; char key[64]; const char *a = tkv_get(kv, nkv, "accent");
+        if (parse_color(a, &c)) { base = c; light = cmix(c, 0xffffff, 0.6f); low = cmix(c, 0, 0.2f); themed = 1; }
+        else if (parse_color(tkv_get(kv, nkv, "accent.base"), &c)) {
+            base = c; themed = 1;
+            light = parse_color(tkv_get(kv, nkv, "accent.light"), &v) ? v : cmix(c, 0xffffff, 0.6f);
+            low = parse_color(tkv_get(kv, nkv, "accent.low"), &v) ? v : cmix(c, 0, 0.2f);
+        } else if (a && *a) for (int i = 0; i < (int)(sizeof ACCENTS / sizeof ACCENTS[0]); i++)   /* one of Banana's, by name */
+            if (!strcmp(a, ACCENTS[i].name)) { base = ACCENTS[i].base; light = ACCENTS[i].light; low = ACCENTS[i].low; themed = 1; }
+        snprintf(key, sizeof key, "accents.%s", name);   /* the picked accent in the theme's own shade of it */
+        if (parse_color(tkv_get(kv, nkv, key), &c)) { base = c; light = cmix(c, 0xffffff, 0.6f); low = cmix(c, 0, 0.2f); themed = 1; }
+    }
+    int mode = !strcmp(text_mode, "dark") ? 1 : !strcmp(text_mode, "light") ? 2 : 0;
+    if (base == 0xf0b429 && mode != 2) { mlog("[menu] accent: yellow\n"); return; }   /* (the yellow's own shades, exactly as before) */
+    const uint32_t ink_dark = 0x17161c, ink_light = 0xffffff;
+    uint32_t ink = mode == 1 ? ink_dark : mode == 2 ? ink_light : contrast(base, ink_dark) >= contrast(base, ink_light) ? ink_dark : ink_light;
+    uint32_t sub = ink;   /* the second line: as much of the plate's colour as still reads (yellow: its brown) */
+    for (float t = 0.5f; t <= 1.0f; t += 0.05f) if (contrast(sub = cmix(base, ink, t), base) >= 4.5f) break;
+    ac_base = base; ac_light = light; ac_on = ink; ac_onsub = sub; ac_barlow = low;
+    mlog("[menu] accent: %s%s, #%06x\n", name, themed ? " in the theme's shade" : "", base);
+}
+static void accent_ready(void) { pthread_once(&accent_once, accent_load); }
+
 static int fonts_ready(void) {   /* the menu's and the pop-ups' fonts, loaded once */
+    accent_ready();
     const char *const med[] = { getenv("BANANADS_MENU_FONT"), "/usr/share/banana/rnds/fonts/PixelifySans-Medium.ttf",
         "/storage/.config/emulationstation/themes/rocknixds-pixel-dark/rnds/fonts/PixelifySans-Medium.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/dejavu/DejaVuSans.ttf" };
@@ -848,7 +986,7 @@ static void draw_header(canvas *c, const char *h, const char *sub, int sub_page)
     if (sub && *sub) { mq_pick = 1; text(c, &F_REG, sub, c->w - S(20), S(19), S(16), C_GREY, S(300), 2); mq_pick = 0; }
 }
 static void bar(canvas *c, int x, int y, int v, int sel) {      /* 10 segments, the theme's progress look */
-    for (int k = 0; k < 10; k++) fill(c, x + k * S(15), y, x + k * S(15) + S(11), y + S(20), k < (v + 5) / 10 ? (sel ? C_ONSEL : C_CYAN) : (sel ? 0xc9921f : C_LINE), 1.0f);
+    for (int k = 0; k < 10; k++) fill(c, x + k * S(15), y, x + k * S(15) + S(11), y + S(20), k < (v + 5) / 10 ? (sel ? C_ONSEL : C_CYAN) : (sel ? C_BARLOW : C_LINE), 1.0f);
 }
 /* a Volume / Brightness row (Quick settings, and Brightness under the main page's tiles): its icon, its name, the bar
  * and the percent; *bar_r: where a tap sets the level */
@@ -1332,7 +1470,7 @@ static void handle(const bmenu_ev *e) {
     else if (b == BM_L && scr == SC_CHEAT) nav(-1, 0); else if (b == BM_R && scr == SC_CHEAT) nav(1, 0);
 }
 
-void bmenu_init(const bmenu_host *h) { H = *h; }
+void bmenu_init(const bmenu_host *h) { H = *h; accent_ready(); }
 void bmenu_session_start(void) { session_t0 = now_ms(); }
 
 int bmenu_run(int start) {
