@@ -28,6 +28,7 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#include <ctype.h>
 #include <errno.h>
 #include <spawn.h>
 #include <sys/wait.h>
@@ -1245,6 +1246,51 @@ static int parse_move(const char *line, int len, mline *m) {
     snprintf(m->name, sizeof m->name, "%.*s", (int)(colon - p), p);
     return 1;
 }
+/* an ordinary line of an answer with inputs inside its words ("Kuuha Dan might use 2146 instead of 214", "about
+ * 214+[B] or [D] while jumping"): its parts, words and spaces apart (the line wraps between them); 0 when nothing in it
+ * is an input. moves: the answer has move rows (only then is a run of digits an input). BananaOS's hint.cpp
+ * inlineMoves's rules */
+static int inline_moves(const char *in, int len, int moves, mpart *out, int max) {
+    int n = 0, inputs = 0, tl = 0; char text[20];
+#define IPUT(k, s, l) do { if (n >= max) return 0; out[n].kind = (k); snprintf(out[n].text, sizeof out[0].text, "%.*s", (int)(l), (s)); n++; } while (0)
+#define IFLUSH() do { if (tl) { IPUT('t', text, tl); tl = 0; } } while (0)
+    for (int i = 0; i < len;) {
+        char ch = in[i];
+        if (ch == '[') {   /* a button in brackets */
+            const char *e = memchr(in + i, ']', (size_t)(len - i)), *o = i + 1 < len ? memchr(in + i + 1, '[', (size_t)(len - i - 1)) : 0;
+            if (e && e > in + i + 1 && e - (in + i) <= 17 && (!o || o > e)) { IFLUSH(); IPUT('b', in + i + 1, e - in - i - 1); inputs++; i = (int)(e - in) + 1; continue; }
+        }
+        /* a motion: three digits or more (1-9), or two right before a plus or a button; not one in a word ("3rd",
+         * "x3"), nor one with a 0 */
+        if (moves && ch >= '1' && ch <= '9' && (i == 0 || !isalnum((unsigned char)in[i - 1]))) {
+            int e = i; while (e < len && isdigit((unsigned char)in[e])) e++;
+            int run = e - i, zero = memchr(in + i, '0', (size_t)run) != 0, input = e < len && (in[e] == '+' || in[e] == '[');
+            if ((e == len || !isalpha((unsigned char)in[e])) && !zero && (run >= 3 || (run == 2 && input))) {
+                IFLUSH(); for (int k = i; k < e; k++) IPUT('d', in + k, 1); inputs++; i = e; continue;
+            }
+            for (int k = i; k < e; k++) { if (tl >= (int)sizeof text - 1) IFLUSH(); text[tl++] = in[k]; }
+            i = e; continue;
+        }
+        if (ch == '+' && !tl && n && out[n - 1].kind != 't') {   /* after an input, a button without brackets ("214+P") */
+            int e = i + 1; while (e < len && in[e] >= 'A' && in[e] <= 'Z') e++;
+            if (e > i + 1 && e - i - 1 <= 3 && (e == len || strchr(" ,+)/.", in[e]))) { IPUT('t', "+", 1); IPUT('b', in + i + 1, e - i - 1); i = e; continue; }
+        }
+        if (tl && (ch == ' ') != (text[tl - 1] == ' ')) IFLUSH();
+        if (tl >= (int)sizeof text - 1) IFLUSH();
+        text[tl++] = ch; i++;
+    }
+    IFLUSH();
+#undef IPUT
+#undef IFLUSH
+    return inputs ? n : 0;
+}
+static float ipart_w(canvas *c, const mpart *pt) {   /* a part's width in a line of text */
+    if (pt->kind == 'd') return S(16);
+    if (pt->kind == 'b') return text_w_raw(&F_MED, pt->text, S(15), 99) + S(15);
+    return text_w_raw(&F_REG, pt->text, S(18), 99);
+}
+typedef struct { mpart part[48]; int n; } iline;   /* a wrapped row of a line with inputs inside it */
+
 /* the arrows, 7x7: right and down-right as drawn, the others turned a quarter at a time; 5 is no direction (a ring) */
 static char ARW[10][7][8];
 static const char *ARWP[10][7];
@@ -1363,6 +1409,14 @@ static void draw_ask(canvas *c, int s, int gx0, int gx1, int gy0, int gy1) {
         else { pthread_mutex_lock(&ask_mu); snprintf(t, sizeof t, "%s", ask_out); pthread_mutex_unlock(&ask_mu); }
         float px = S(18), wmax = gx1 - gx0 - S(32); int lh = S(26), top = gy0 + S(14), per = (gy1 - S(30) - top) / lh;
         arrows_make();
+        static iline il[120]; int ni = 0;
+        int has_moves = 0;   /* (an answer with move rows: only there is a run of digits in a sentence an input) */
+        for (const char *p = t; st == 2 && !has_moves;) {
+            const char *e = strchr(p, '\n'); if (!e) e = p + strlen(p);
+            mline tmp; has_moves = parse_move(p, (int)(e - p), &tmp);
+            if (!*e) break;
+            p = e + 1;
+        }
         for (const char *p = t; n < 400;) {
             const char *e = strchr(p, '\n'); if (!e) e = p + strlen(p);
             if (st == 2 && nm < 120 && parse_move(p, (int)(e - p), &moves[nm])) {
@@ -1371,12 +1425,28 @@ static void draw_ask(canvas *c, int s, int gx0, int gx1, int gy0, int gy1) {
                 else { rm[n] = nm; rpart[n++] = 2; if (n < 400) { rm[n] = nm; rpart[n++] = 3; } }
                 nm++;
             } else {
-                static char para[2000]; static int ls[200], ll[200];
-                int pl = (int)(e - p) < (int)sizeof para - 1 ? (int)(e - p) : (int)sizeof para - 1;
-                memcpy(para, p, (size_t)pl); para[pl] = 0;
-                int k = pl ? ask_wrap(&F_REG, para, px, wmax, ls, ll, 200) : 0;
-                if (!k) { rs[n] = (int)(p - t); rl[n] = 0; rm[n++] = -1; }
-                for (int j = 0; j < k && n < 400; j++) { rs[n] = (int)(p - t) + ls[j]; rl[n] = ll[j]; rm[n++] = -1; }
+                static mpart ip[96];
+                int np = st == 2 && ni < 120 ? inline_moves(p, (int)(e - p), has_moves, ip, 96) : 0;
+                if (np) {
+                    il[ni].n = 0;   /* inputs inside the words: wrapped a word at a time, an input and what is joined to it whole */
+                    float x = 0; int row = ni;
+                    for (int j = 0; j < np && ni < 120;) {
+                        int sp = ip[j].kind == 't' && ip[j].text[0] == ' ', k = j + 1; float w = ipart_w(c, &ip[j]);
+                        if (!sp) while (k < np && !(ip[k].kind == 't' && ip[k].text[0] == ' ')) w += ipart_w(c, &ip[k++]);
+                        if (sp && x == 0) { j = k; continue; }   /* (no space at a row's start) */
+                        if (!sp && x > 0 && x + w > wmax) { if (n < 400) { rm[n] = row; rpart[n++] = 4; } row = ++ni; if (ni >= 120) break; il[ni].n = 0; x = 0; }
+                        for (; j < k; j++) if (il[row].n < 48) il[row].part[il[row].n++] = ip[j];
+                        x += w;
+                    }
+                    if (ni < 120 && n < 400) { rm[n] = row; rpart[n++] = 4; ni++; }
+                } else {
+                    static char para[2000]; static int ls[200], ll[200];
+                    int pl = (int)(e - p) < (int)sizeof para - 1 ? (int)(e - p) : (int)sizeof para - 1;
+                    memcpy(para, p, (size_t)pl); para[pl] = 0;
+                    int k = pl ? ask_wrap(&F_REG, para, px, wmax, ls, ll, 200) : 0;
+                    if (!k) { rs[n] = (int)(p - t); rl[n] = 0; rpart[n] = 0; rm[n++] = -1; }
+                    for (int j = 0; j < k && n < 400; j++) { rs[n] = (int)(p - t) + ls[j]; rl[n] = ll[j]; rpart[n] = 0; rm[n++] = -1; }
+                }
             }
             if (!*e) break;
             p = e + 1;
@@ -1388,6 +1458,20 @@ static void draw_ask(canvas *c, int s, int gx0, int gx1, int gy0, int gy1) {
         if (ask_top < 0) ask_top = 0;
         for (int i = ask_top, k = 0; i < n && k < per; i++, k++) {
             int y = top + k * lh;
+            if (rpart[i] == 4) {   /* a line with inputs inside it */
+                float x = gx0 + S(16); int ak = S(2) < 1 ? 1 : S(2);
+                for (int j = 0; j < il[rm[i]].n; j++) {
+                    const mpart *pt = &il[rm[i]].part[j];
+                    if (pt->kind == 'd') bitmap(c, ARWP[pt->text[0] - '0'], 7, (int)x, y + S(6), ak, C_LIGHT);
+                    else if (pt->kind == 'b') {
+                        float bwid = text_w_raw(&F_MED, pt->text, S(15), 99) + S(12);
+                        box(c, (int)x, y + S(1), (int)(x + bwid), y + S(24), S(5), S(2) < 1 ? 1 : S(2), C_CYAN, C_PANEL);
+                        text_raw(c, &F_MED, pt->text, x + S(6), y + S(4), S(15), C_LIGHT, 0, 0);
+                    } else text_raw(c, &F_REG, pt->text, x, y, S(18), C_LIGHT, 0, 0);
+                    x += ipart_w(c, pt);
+                }
+                continue;
+            }
             if (rm[i] >= 0) {
                 const mline *mv = &moves[rm[i]];
                 if (rpart[i] != 3) text_raw(c, &F_MED, mv->name, gx0 + S(16), y, S(18), C_LIGHT, wmax, 0);

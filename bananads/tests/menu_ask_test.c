@@ -169,6 +169,19 @@ static int h_poll(void* c, bmenu_ev* e)
         l = "- Aoi Hana (3-hit rush): 214+P, three times in a row";   // (a KOF '98 answer's own shorthand, unbracketed)
         check(parse_move(l, (int)strlen(l), &m) && !strcmp(m.name, "Aoi Hana (3-hit rush)") && m.n == 6 && m.part[2].kind == 'd' &&
               m.part[4].kind == 'b' && !strcmp(m.part[4].text, "P") && m.part[5].kind == 't', "a button without brackets after a plus, words after it");
+        {   // inputs inside a sentence (an Andy Bogard answer's notes), only in an answer with move rows
+            mpart ip[64]; const char* q = "- Genei Shiranui is an air move, about 214+[B] or [D] while jumping.";
+            int np = inline_moves(q, (int)strlen(q), 1, ip, 64), d = 0, b = 0;
+            for (int j = 0; j < np; j++) { d += ip[j].kind == 'd'; b += ip[j].kind == 'b'; }
+            check(np > 0 && d == 3 && b == 2, "a motion and buttons inside a sentence");
+            q = "- Kuuha Dan might use 2146 instead of 214.";
+            np = inline_moves(q, (int)strlen(q), 1, ip, 64); d = 0;
+            for (int j = 0; j < np; j++) d += ip[j].kind == 'd';
+            check(d == 7, "two motions inside a sentence");
+            check(!inline_moves(q, (int)strlen(q), 0, ip, 64), "an answer with no move rows: numbers stay numbers");
+            q = "Beat 12 enemies in the 3rd stage, 360 times over.";
+            check(!inline_moves(q, (int)strlen(q), 1, ip, 64), "two digits alone, 3rd, 360: no input");
+        }
         l = "Dodge: A+B";
         check(parse_move(l, (int)strlen(l), &m) && m.n == 3 && m.part[0].kind == 'b' && m.part[2].kind == 'b', "A+B: both buttons");
         return key_ev(e, BM_B);
@@ -226,6 +239,7 @@ int main(void)
                "sleep 1\n"
                "echo 'Head north out of the village, past the windmill, and cross the old stone bridge over the river.'\n"
                "echo 'Ice Ball: 236+[FP]'; echo 'Slide: 4+[LP]+[BP]+[BK]'; echo 'Charge: 4 (hold), 6+[P]'; echo 'Dash: 66'\n"
+               "echo '- Genei Shiranui is an air move, about 214+[B] or [D] while jumping, a long line that has to wrap.'\n"
                "echo\n"
                "for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do echo \"Step $i: keep going along the road until something happens.\"; done\n"
                "echo 'Sites: example.com'\n", workdir, workdir);
