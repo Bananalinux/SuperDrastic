@@ -9,9 +9,12 @@ extern "C" {
 #endif
 
 enum { BM_A, BM_B, BM_Y, BM_L, BM_R, BM_START, BM_UP, BM_DOWN, BM_LEFT, BM_RIGHT, BM_MENU, BM_X };
-enum { BM_EV_KEY = 1, BM_EV_TOUCH = 2 };
+// BM_EV_MOVE and BM_EV_UP: the finger moving on the bottom panel after a BM_EV_TOUCH, and lifted (where it was): Ask's
+// answers scroll by drag
+enum { BM_EV_KEY = 1, BM_EV_TOUCH = 2, BM_EV_MOVE = 3, BM_EV_UP = 4 };
 typedef struct {
-    int kind;      // BM_EV_KEY: key (BM_*) and down; BM_EV_TOUCH: a touch going down at (x, y), bottom panel pixels
+    int kind;      // BM_EV_KEY: key (BM_*) and down; BM_EV_TOUCH: a touch going down at (x, y), bottom panel pixels;
+                   // BM_EV_MOVE / BM_EV_UP: that touch moved to (x, y) / lifted there
     int key, down;
     int x, y;
 } bmenu_ev;

@@ -913,6 +913,8 @@ static int ask_on = -1;                 /* banana-ask there and hints.conf usabl
 static char ask_bin[256], ask_dir[256];   /* banana-ask; the conversation's folder (BANANADS_ASK_DIR: the tests) */
 static int ask_shot_on = 1, ask_new = 1, ask_sel, ask_have, ask_follow, ask_key, ask_shift;
 static int ask_top, ask_rows, ask_per = 1;   /* the answer's first row shown, its rows, the rows a screen holds (as last drawn) */
+/* a drag on the answer's text moves it as far as the finger goes (BananaOS's reader's way); one that moved is no tap */
+static int ask_drag_y = -1, ask_drag_top, ask_dragging;
 static char ask_text[300];              /* the keyboard's question */
 static pthread_mutex_t ask_mu = PTHREAD_MUTEX_INITIALIZER;
 static int ask_state, ask_drawn;        /* 0 nothing asked, 1 asking, 2 answered, 3 failed (ask_mu); the one last drawn */
@@ -1382,7 +1384,7 @@ static void draw_ask(canvas *c, int s, int gx0, int gx1, int gy0, int gy1) {
             int pages = (n + per - 1) / per, at = ask_top + per >= n ? pages : ask_top / per + 1;
             char pg[40]; snprintf(pg, sizeof pg, "%d / %d", at, pages);
             text_raw(c, &F_REG, pg, gx1 - S(14), gy1 - S(26), S(14), C_GREY, 0, 2);
-            text(c, &F_REG, "up / down: a screen", gx0 + S(16), gy1 - S(26), S(14), C_GREY, 0, 0);
+            text(c, &F_REG, "drag, or up / down", gx0 + S(16), gy1 - S(26), S(14), C_GREY, 0, 0);
         }
     }
 }
@@ -1836,8 +1838,8 @@ static void tap(int px, int py) {               /* a touch-down on the bottom pa
     } else if (scr == SC_ASKANS || scr == SC_ASKPIN) {
         if (scr == SC_ASKANS && in_rect(R_PX, px, py)) { ask_more(); return; }
         if (in_rect(R_PY, px, py)) { if (scr == SC_ASKPIN) ask_unpin(); else ask_pin_answer(); return; }
-        /* the text: a tap turns a screen, back in its top half, on in its bottom half */
-        if (in_rect(R_ANS, px, py)) nav(0, py < (R_ANS.y0 + R_ANS.y1) / 2 ? -1 : 1);
+        /* the text: a drag may start (a tap, once lifted without one, turns a screen: up in its top half, down below) */
+        if (in_rect(R_ANS, px, py)) { ask_drag_y = py; ask_drag_top = ask_top; ask_dragging = 0; }
         return;
     }
     if (scr == SC_MAIN) {
@@ -1878,8 +1880,27 @@ static void tap(int px, int py) {               /* a touch-down on the bottom pa
 /* ---------- input: the host's events (the pad, the bottom touchscreen) ---------- */
 static int held_dir, rep_dx, rep_dy; static long long rep_next;
 static void dir_press(int dx, int dy) { nav(dx, dy); held_dir = 1; rep_dx = dx; rep_dy = dy; rep_next = now_ms() + 380; }
+/* the finger moving on the answer's text: the text follows it, a row for every row's height it went (past a little way,
+ * so a shaky tap stays a tap); lifted: the end of the drag, or a tap on the text after all */
+static void touch_move(int py) {
+    if ((scr != SC_ASKANS && scr != SC_ASKPIN) || ask_drag_y < 0) return;
+    canvas *c = &CV[1];   /* (S(): the bottom panel's scale) */
+    int dy = ask_drag_y - py, lh = S(26) < 1 ? 1 : S(26);
+    if (!ask_dragging && abs(dy) < S(12)) return;
+    ask_dragging = 1;
+    int n = ask_drag_top + (int)lroundf((float)dy / lh), last = ask_rows - ask_per > 0 ? ask_rows - ask_per : 0;
+    if (n > last) n = last;
+    if (n < 0) n = 0;
+    if (n != ask_top) { ask_top = n; dirty_bot = 1; }
+}
+static void touch_up(int py) {
+    if ((scr == SC_ASKANS || scr == SC_ASKPIN) && ask_drag_y >= 0 && !ask_dragging) nav(0, py < (R_ANS.y0 + R_ANS.y1) / 2 ? -1 : 1);
+    ask_drag_y = -1; ask_dragging = 0;
+}
 static void handle(const bmenu_ev *e) {
     if (e->kind == BM_EV_TOUCH) { if (scr != SC_BUSY) { boost(400); tap(e->x, e->y); } return; }
+    if (e->kind == BM_EV_MOVE) { touch_move(e->y); return; }
+    if (e->kind == BM_EV_UP) { touch_up(e->y); return; }
     int b = e->key;
     if (!e->down) { if (b == BM_UP || b == BM_DOWN || b == BM_LEFT || b == BM_RIGHT) held_dir = 0; return; }
     boost(400);

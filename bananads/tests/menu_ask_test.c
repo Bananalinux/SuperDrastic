@@ -107,10 +107,32 @@ static int h_poll(void* c, bmenu_ev* e)
         snprintf(p, sizeof p, "%s/conv/shot.png", workdir);
         check(access(p, F_OK) != 0, "the picture was deleted after the question");
         return key_ev(e, BM_DOWN);
-    case 4:
-        save("ask-answer-2");
-        check(ask_rows > ask_per && ask_top > 0, "down shows the answer's next screen");
-        return key_ev(e, BM_X);   // More
+    case 4: {
+        // down a screen; then a drag on the text (it follows the finger), and a tap on it lifted without moving (a screen)
+        static int sub, before;
+        int x = (R_ANS.x0 + R_ANS.x1) / 2, y = R_ANS.y0 + 60;
+        switch (sub++) {
+        case 0:
+            save("ask-answer-2");
+            check(ask_rows > ask_per && ask_top > 0, "down shows the answer's next screen");
+            before = ask_top;
+            step--; e->kind = BM_EV_TOUCH; e->x = x; e->y = y; return 1;
+        case 1: step--; e->kind = BM_EV_MOVE; e->x = x; e->y = y + 4; return 1;   // (a wobble: no scroll yet)
+        case 2:
+            check(ask_top == before, "a few pixels' wobble doesn't scroll");
+            step--; e->kind = BM_EV_MOVE; e->x = x; e->y = y + 140; return 1;
+        case 3: step--; e->kind = BM_EV_UP; e->x = x; e->y = y + 140; return 1;
+        case 4:
+            check(ask_top < before && ask_top == (before - 5 > 0 ? before - 5 : 0), "a drag down moves the text down as far as the finger went");
+            save("ask-dragged");
+            before = ask_top;
+            step--; e->kind = BM_EV_TOUCH; e->x = x; e->y = R_ANS.y1 - 40; return 1;
+        case 5: step--; e->kind = BM_EV_UP; e->x = x; e->y = R_ANS.y1 - 40; return 1;
+        default:
+            check(ask_top > before, "a tap on the text's lower half, lifted without a drag, turns a screen");
+            return key_ev(e, BM_X);   // More
+        }
+    }
     case 5:
         if (ask_now() == 1) { step--; wait_until = now_ms() + 100; return 0; }
         snprintf(p, sizeof p, "%s/args-2.txt", workdir);

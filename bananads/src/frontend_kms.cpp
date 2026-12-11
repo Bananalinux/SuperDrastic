@@ -1581,6 +1581,7 @@ struct MenuHost {
     Alsa* snd = nullptr;
     std::string rom;
     std::deque<bmenu_ev> q;
+    int tx = -1, ty = -1;  // where the finger was at the last report (a move is sent only when it moved)
     bool quit = false;
     bool nosave = false;  // the quit is Quit without saving
 };
@@ -1691,11 +1692,17 @@ static int mh_poll(void* c, bmenu_ev* out) {
                         else if (x.type == EV_KEY && (x.code == BTN_TOUCH || (d.pointer && x.code == BTN_LEFT)))
                             d.down = x.value != 0;
                         else if (x.type == EV_SYN && x.code == SYN_REPORT) {
-                            if (d.down && !d.was && d.panel == 1) {  // (the menu is on the bottom panel)
+                            if ((d.down || d.was) && d.panel == 1) {  // (the menu is on the bottom panel)
                                 const Display* dp = m->dp;
                                 int px = d.maxx > d.minx ? (int)((double)(d.x - d.minx) * dp->W / (d.maxx - d.minx + 1)) : d.x;
                                 int py = d.maxy > d.miny ? (int)((double)(d.y - d.miny) * dp->H / (d.maxy - d.miny + 1)) : d.y;
-                                m->q.push_back({BM_EV_TOUCH, 0, 1, px, py});
+                                // the press, then where the finger goes (a move only when it moved: Ask's answers scroll by
+                                // drag) and where it lifts
+                                if (d.down && !d.was) m->q.push_back({BM_EV_TOUCH, 0, 1, px, py});
+                                else if (d.down && (px != m->tx || py != m->ty)) m->q.push_back({BM_EV_MOVE, 0, 1, px, py});
+                                else if (!d.down) m->q.push_back({BM_EV_UP, 0, 0, px, py});
+                                m->tx = px;
+                                m->ty = py;
                             }
                             d.was = d.down;
                         }
