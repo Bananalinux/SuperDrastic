@@ -166,6 +166,11 @@ static int h_poll(void* c, bmenu_ev* e)
         check(parse_move(l, (int)strlen(l), &m) && m.n == 7 && m.part[0].kind == 'd' && m.part[1].kind == 't' && m.part[2].kind == 'b' && !strcmp(m.name, "Slide"), "a move's line read: a direction, buttons");
         l = "Tip: you need 2 keys to open the gate in the castle";
         check(!parse_move(l, (int)strlen(l), &m), "a sentence with a number is not a move");
+        l = "- Aoi Hana (3-hit rush): 214+P, three times in a row";   // (a KOF '98 answer's own shorthand, unbracketed)
+        check(parse_move(l, (int)strlen(l), &m) && !strcmp(m.name, "Aoi Hana (3-hit rush)") && m.n == 6 && m.part[2].kind == 'd' &&
+              m.part[4].kind == 'b' && !strcmp(m.part[4].text, "P") && m.part[5].kind == 't', "a button without brackets after a plus, words after it");
+        l = "Dodge: A+B";
+        check(parse_move(l, (int)strlen(l), &m) && m.n == 3 && m.part[0].kind == 'b' && m.part[2].kind == 'b', "A+B: both buttons");
         return key_ev(e, BM_B);
     }
     case 13:

@@ -1184,7 +1184,8 @@ static void ask_unpin(void) {   /* Y on a pin: its file goes; the list again (th
 
 /* ---- a move list's line, as the model is asked to write one ("Ice Ball: 236+[FP]", "Jump: [A]"): the name, then
  * directions (numpad digits, as the character faces right), buttons (drawn in a box with the game's own name) and bits
- * of text. The same rules as BananaOS's hint.cpp parseMove; any other line is an ordinary one */
+ * of text, and a short name in capitals beside a plus as a button too ("236+P"). The same rules as BananaOS's
+ * hint.cpp parseMove; any other line is an ordinary one */
 typedef struct { char kind, text[20]; } mpart;   /* 'd' a direction, 'b' a button, 't' text */
 typedef struct { char name[64]; mpart part[24]; int n; } mline;
 static int mword_count(const char *t) { int w = 0; for (int i = 0; t[i]; i++) if (((t[i] | 32) >= 'a' && (t[i] | 32) <= 'z') && (i == 0 || !(((t[i - 1] | 32) >= 'a' && (t[i - 1] | 32) <= 'z')))) w++; return w; }
@@ -1218,6 +1219,24 @@ static int parse_move(const char *line, int len, mline *m) {
             if (after || zero) { for (size_t k = i; k < e; k++) if (tl < (int)sizeof text - 1) text[tl++] = in[k]; }   /* a count ("x3"), a full circle ("360") */
             else { MFLUSH(); for (size_t k = i; k < e; k++) { if (m->n >= 24) return 0; m->part[m->n].kind = 'd'; m->part[m->n].text[0] = in[k]; m->part[m->n].text[1] = 0; m->n++; dirs++; } }
             i = e;
+        } else if (ch == '+') {
+            /* a button written without its brackets beside a plus ("236+P", "A+B"): a short name in capitals, as a model
+             * writes its own shorthand for a group of buttons ("P" for either punch) */
+            int tb = tl; while (tb > 0 && text[tb - 1] >= 'A' && text[tb - 1] <= 'Z') tb--;
+            if (tl - tb >= 1 && tl - tb <= 3 && (tb == 0 || strchr(" ,(/", text[tb - 1]))) {
+                char w[8]; int wl = tl - tb; memcpy(w, text + tb, (size_t)wl); w[wl] = 0;
+                tl = tb; MFLUSH();
+                if (m->n >= 24) return 0;
+                m->part[m->n].kind = 'b'; snprintf(m->part[m->n].text, sizeof m->part[0].text, "%s", w); m->n++; buttons++;
+            }
+            if (tl < (int)sizeof text - 1) text[tl++] = '+'; else return 0;
+            size_t e = ++i; while (e < inl && in[e] >= 'A' && in[e] <= 'Z') e++;
+            if (e > i && e - i <= 3 && (e == inl || strchr(" ,+)/", in[e]))) {
+                MFLUSH();
+                if (m->n >= 24) return 0;
+                m->part[m->n].kind = 'b'; snprintf(m->part[m->n].text, sizeof m->part[0].text, "%.*s", (int)(e - i), in + i); m->n++; buttons++;
+                i = e;
+            }
         } else { if (tl < (int)sizeof text - 1) text[tl++] = ch; else return 0; i++; }
     }
     MFLUSH();
