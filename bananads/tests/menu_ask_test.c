@@ -97,7 +97,7 @@ static int h_poll(void* c, bmenu_ev* e)
         if (ask_now() == 1) { step--; wait_until = now_ms() + 100; return 0; }
         save("ask-answer");
         check(ask_now() == 2, "the answer came");
-        check(ask_pages >= 2, "a long answer is in pages");
+        check(ask_rows > ask_per, "a long answer is more than a screen");
         snprintf(p, sizeof p, "%s/args-1.txt", workdir);
         { const char* a = slurp(p);
           check(strstr(a, "--new") && strstr(a, "--png") && strstr(a, "--game\nAsk Quest\n") && strstr(a, "--system\nNintendo DS\n"),
@@ -109,7 +109,7 @@ static int h_poll(void* c, bmenu_ev* e)
         return key_ev(e, BM_DOWN);
     case 4:
         save("ask-answer-2");
-        check(ask_page == 1, "down shows the answer's next page");
+        check(ask_rows > ask_per && ask_top > 0, "down shows the answer's next screen");
         return key_ev(e, BM_X);   // More
     case 5:
         if (ask_now() == 1) { step--; wait_until = now_ms() + 100; return 0; }
@@ -132,10 +132,16 @@ static int h_poll(void* c, bmenu_ev* e)
         snprintf(p, sizeof p, "%s/args-3.txt", workdir);
         { const char* a = slurp(p);
           check(!strstr(a, "--new") && strstr(a, "\nAnd?\n"), "the typed reply carries on the conversation"); }
+        save("ask-moves");
+        {   // a move's line read: a direction, buttons; a sentence with a number in it is none
+            mline m; const char* l = "Slide: 4+[LP]+[BP]+[BK]";
+            check(parse_move(l, (int)strlen(l), &m) && m.n == 7 && m.part[0].kind == 'd' && m.part[1].kind == 't' && m.part[2].kind == 'b' && !strcmp(m.name, "Slide"), "a move's line read: a direction, buttons");
+            l = "Tip: you need 2 keys to open the gate in the castle";
+            check(!parse_move(l, (int)strlen(l), &m), "a sentence with a number is not a move");
+        }
         return key_ev(e, BM_B);
     case 12:
-        check(scr == SC_ASK, "B from the answer: the start page");
-        check(ask_nrows() == ASK_ROWS, "the start page now has The last answer");
+        check(scr == SC_ASK && ask_nrows() == ASK_ROWS, "B: the start page, with The last answer");
         save("ask-start-last");
         return key_ev(e, BM_B);
     case 13:
@@ -173,6 +179,7 @@ int main(void)
                "for a in \"$@\"; do printf '%%s\\n' \"$a\"; done > '%s'/args-$n.txt\n"
                "sleep 1\n"
                "echo 'Head north out of the village, past the windmill, and cross the old stone bridge over the river.'\n"
+               "echo 'Ice Ball: 236+[FP]'; echo 'Slide: 4+[LP]+[BP]+[BK]'; echo 'Charge: 4 (hold), 6+[P]'; echo 'Dash: 66'\n"
                "echo\n"
                "for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do echo \"Step $i: keep going along the road until something happens.\"; done\n"
                "echo 'Sites: example.com'\n", workdir, workdir);
