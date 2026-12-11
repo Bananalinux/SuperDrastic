@@ -133,18 +133,37 @@ static int h_poll(void* c, bmenu_ev* e)
         { const char* a = slurp(p);
           check(!strstr(a, "--new") && strstr(a, "\nAnd?\n"), "the typed reply carries on the conversation"); }
         save("ask-moves");
-        {   // a move's line read: a direction, buttons; a sentence with a number in it is none
-            mline m; const char* l = "Slide: 4+[LP]+[BP]+[BK]";
-            check(parse_move(l, (int)strlen(l), &m) && m.n == 7 && m.part[0].kind == 'd' && m.part[1].kind == 't' && m.part[2].kind == 'b' && !strcmp(m.name, "Slide"), "a move's line read: a direction, buttons");
-            l = "Tip: you need 2 keys to open the gate in the castle";
-            check(!parse_move(l, (int)strlen(l), &m), "a sentence with a number is not a move");
-        }
+        check(R_PY.x1 > R_PY.x0, "the answer has a Y Pin pill");
+        return key_ev(e, BM_Y);   // Pin
+    case 12: {
+        check(npins == 1 && !strcmp(PINS[0].title, "Where do I go next? And?"), "Y pinned it, named after the conversation and the reply");
+        check(npins == 1 && strstr(PINS[0].text, "Ice Ball: 236+[FP]") != 0, "the pin holds the answer as it came");
+        snprintf(p, sizeof p, "%s/ask/Nintendo DS/Ask Quest (USA)", workdir);
+        check(!strcmp(pin_dir, p), "pins in <data>/ask/Nintendo DS/<the game's file without its extension>");
+        mline m; const char* l = "Slide: 4+[LP]+[BP]+[BK]";
+        check(parse_move(l, (int)strlen(l), &m) && m.n == 7 && m.part[0].kind == 'd' && m.part[1].kind == 't' && m.part[2].kind == 'b' && !strcmp(m.name, "Slide"), "a move's line read: a direction, buttons");
+        l = "Tip: you need 2 keys to open the gate in the castle";
+        check(!parse_move(l, (int)strlen(l), &m), "a sentence with a number is not a move");
         return key_ev(e, BM_B);
-    case 12:
-        check(scr == SC_ASK && ask_nrows() == ASK_ROWS, "B: the start page, with The last answer");
-        save("ask-start-last");
-        return key_ev(e, BM_B);
+    }
     case 13:
+        check(scr == SC_ASK && ask_nrows() == ASK_ROWS, "B: the start page, with Pinned answers and The last answer");
+        save("ask-start-last");
+        return tap_ev(e, R_AROW[7]);   // Pinned answers
+    case 14:
+        save("ask-pins");
+        check(scr == SC_ASKPINS, "Pinned answers lists the game's pins");
+        return key_ev(e, BM_A);
+    case 15:
+        save("ask-pin");
+        check(scr == SC_ASKPIN && ask_pin == 0, "A opens the pin, from the card (no banana-ask run)");
+        return key_ev(e, BM_Y);   // Unpin
+    case 16:
+        snprintf(p, sizeof p, "%s/ask/Nintendo DS/Ask Quest (USA)", workdir);
+        { int left = 0; DIR* d = opendir(p); struct dirent* de; while (d && (de = readdir(d))) if (strstr(de->d_name, ".txt")) left++; if (d) closedir(d);
+          check(npins == 0 && left == 0 && scr == SC_ASK, "Y unpinned it: the file gone, back on the start page"); }
+        return key_ev(e, BM_B);
+    case 17:
         check(scr == SC_MAIN, "B from the start page: the main page");
         return key_ev(e, BM_START);
     default:
@@ -188,6 +207,10 @@ int main(void)
     char rm[600]; snprintf(rm, sizeof rm, "rm -f '%s'/args-*.txt", workdir);
     if (system(rm)) {}
     setenv("BANANADS_ASK_DIR", conv, 1);
+    char settings[600]; snprintf(settings, sizeof settings, "%s/settings.conf", workdir);
+    setenv("BANANA_SETTINGS", settings, 1);   // (the pins beside it: <work>/ask/...)
+    char rmp[700]; snprintf(rmp, sizeof rmp, "rm -rf '%s/ask'", workdir);
+    if (system(rmp)) {}
 
     // without banana-ask: no Ask
     setenv("BANANADS_ASK", "/nonexistent/banana-ask", 1);
@@ -203,7 +226,7 @@ int main(void)
 
     step = 0;
     check(bmenu_run(0) == 1, "the menu ran");
-    check(step >= 14, "the whole script ran");
+    check(step >= 18, "the whole script ran");
     printf("%s\n", fails ? "FAILED" : "all passed");
     return fails ? 1 : 0;
 }
