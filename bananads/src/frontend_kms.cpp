@@ -675,6 +675,36 @@ struct Display {
         return true;
     }
 
+    // Ask's picture (menu.h's ask_shot): the game's two screens as last shown, top over bottom, before the shader, at
+    // the DS's own 256x192 each (a picture 16 times smaller than render.scale 4's, and all a model needs to see)
+    bool ask_shot(const char* path) {
+        std::vector<uint8_t> rgb;
+        int w = 0, h = 0;
+        {
+            Lock l(mu);
+            if (scanout < 0) return false;
+            const Buf* in[2] = {slot(0, scanout), slot(1, scanout)};
+            if (!in[0]->map || !in[1]->map || in[0]->w != in[1]->w || in[0]->h != in[1]->h || !in[0]->w) return false;
+            const int sw = (int)in[0]->w, k = sw >= 512 ? sw / 256 : 1;
+            w = sw / k;
+            h = (int)in[0]->h / k;
+            rgb.resize((size_t)w * h * 2 * 3);
+            std::vector<uint32_t> row(sw);
+            for (int s = 0; s < 2; s++)
+                for (int y = 0; y < h; y++) {
+                    row_to32(*in[s], (uint32_t)(y * k), row.data(), (uint32_t)sw);
+                    uint8_t* o = &rgb[((size_t)s * h + y) * w * 3];
+                    for (int x = 0; x < w; x++) {
+                        const uint32_t p = row[(size_t)x * k];
+                        o[x * 3] = (uint8_t)(p >> 16);
+                        o[x * 3 + 1] = (uint8_t)(p >> 8);
+                        o[x * 3 + 2] = (uint8_t)p;
+                    }
+                }
+        }
+        return screenshot_png(path, rgb.data(), w, h * 2);
+    }
+
     void add_plane(drmModeAtomicReq* r, Panel& q, const Buf& b) {
         drmModeAtomicAddProperty(r, q.plane, q.p_fb, b.fb);
         drmModeAtomicAddProperty(r, q.plane, q.p_crtc, q.crtc);
@@ -1551,6 +1581,7 @@ struct MenuHost {
     Alsa* snd = nullptr;
     std::string rom;
     std::deque<bmenu_ev> q;
+    int tx = -1, ty = -1;  // where the finger was at the last report (a move is sent only when it moved)
     bool quit = false;
     bool nosave = false;  // the quit is Quit without saving
 };
@@ -1643,6 +1674,7 @@ static void mh_show(void* c, int panel, int k) {
     dp->mnext[panel] = k ^ 1;  // the next picture goes into the other one
 }
 static int mh_grab_top(void* c, uint32_t* dst, int pitch, int w, int h) { return ((MenuHost*)c)->dp->grab_top(dst, pitch, w, h); }
+static int mh_ask_shot(void* c, const char* path) { return ((MenuHost*)c)->dp->ask_shot(path) ? 0 : -1; }
 static int mh_poll(void* c, bmenu_ev* out) {
     MenuHost* m = (MenuHost*)c;
     if (m->q.empty()) {
@@ -1660,11 +1692,17 @@ static int mh_poll(void* c, bmenu_ev* out) {
                         else if (x.type == EV_KEY && (x.code == BTN_TOUCH || (d.pointer && x.code == BTN_LEFT)))
                             d.down = x.value != 0;
                         else if (x.type == EV_SYN && x.code == SYN_REPORT) {
-                            if (d.down && !d.was && d.panel == 1) {  // (the menu is on the bottom panel)
+                            if ((d.down || d.was) && d.panel == 1) {  // (the menu is on the bottom panel)
                                 const Display* dp = m->dp;
                                 int px = d.maxx > d.minx ? (int)((double)(d.x - d.minx) * dp->W / (d.maxx - d.minx + 1)) : d.x;
                                 int py = d.maxy > d.miny ? (int)((double)(d.y - d.miny) * dp->H / (d.maxy - d.miny + 1)) : d.y;
-                                m->q.push_back({BM_EV_TOUCH, 0, 1, px, py});
+                                // the press, then where the finger goes (a move only when it moved: Ask's answers scroll by
+                                // drag) and where it lifts
+                                if (d.down && !d.was) m->q.push_back({BM_EV_TOUCH, 0, 1, px, py});
+                                else if (d.down && (px != m->tx || py != m->ty)) m->q.push_back({BM_EV_MOVE, 0, 1, px, py});
+                                else if (!d.down) m->q.push_back({BM_EV_UP, 0, 0, px, py});
+                                m->tx = px;
+                                m->ty = py;
                             }
                             d.was = d.down;
                         }
@@ -2088,6 +2126,7 @@ int run_kms(Emu& emu, const Config& cfg) {
         h.canvas = mh_canvas;
         h.show = mh_show;
         h.grab_top = mh_grab_top;
+        h.ask_shot = mh_ask_shot;
         h.poll = mh_poll;
         h.battery = mh_battery;
         h.save = mh_save;

@@ -9,9 +9,12 @@ extern "C" {
 #endif
 
 enum { BM_A, BM_B, BM_Y, BM_L, BM_R, BM_START, BM_UP, BM_DOWN, BM_LEFT, BM_RIGHT, BM_MENU, BM_X };
-enum { BM_EV_KEY = 1, BM_EV_TOUCH = 2 };
+// BM_EV_MOVE and BM_EV_UP: the finger moving on the bottom panel after a BM_EV_TOUCH, and lifted (where it was): Ask's
+// answers scroll by drag
+enum { BM_EV_KEY = 1, BM_EV_TOUCH = 2, BM_EV_MOVE = 3, BM_EV_UP = 4 };
 typedef struct {
-    int kind;      // BM_EV_KEY: key (BM_*) and down; BM_EV_TOUCH: a touch going down at (x, y), bottom panel pixels
+    int kind;      // BM_EV_KEY: key (BM_*) and down; BM_EV_TOUCH: a touch going down at (x, y), bottom panel pixels;
+                   // BM_EV_MOVE / BM_EV_UP: that touch moved to (x, y) / lifted there
     int key, down;
     int x, y;
 } bmenu_ev;
@@ -62,6 +65,9 @@ typedef struct {
     const char* (*cheat_name)(void* ctx, int i);
     int (*cheat_get)(void* ctx, int i);
     void (*cheat_set)(void* ctx, int i, int on);
+    // Ask (BananaOS's banana-ask, Y on the main page): the game's two screens as the menu found them, top over bottom,
+    // a PNG at the DS's own size (256x384) written to path; 0: done. Unset: the questions go without a picture
+    int (*ask_shot)(void* ctx, const char* path);
 } bmenu_host;
 
 void bmenu_init(const bmenu_host* host);  // once, before the first bmenu_run

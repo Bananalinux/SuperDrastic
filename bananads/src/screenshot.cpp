@@ -44,6 +44,13 @@ void screenshot_save(const std::string& dir, const std::string& game, std::vecto
     }).detach();
 }
 
+bool screenshot_png(const std::string& path, const uint8_t* rgb, int w, int h) {
+    const std::string tmp = path + ".tmp";
+    const bool ok = stbi_write_png(tmp.c_str(), w, h, 3, rgb, w * 3) != 0 && rename(tmp.c_str(), path.c_str()) == 0;
+    if (!ok) remove(tmp.c_str());
+    return ok;
+}
+
 bool screenshot_wait(int ms) {
     for (int i = 0; i < ms / 10 && g_pending.load() > 0; i++) usleep(10000);
     return g_pending.load() == 0;
