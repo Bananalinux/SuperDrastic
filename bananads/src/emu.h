@@ -105,11 +105,12 @@ public:
     // Run-ahead (runahead = 1 or 2, experimental): right after run_frame(), the state kept in memory, n more frames
     // run with the same buttons (the last one's picture is the one shown: before_last() points draw_into at it,
     // after_last() may copy it), and the state put back, so the game answers a press n frames sooner than its own
-    // lag. Those frames are undone: no sound, no save writes, no microphone or network traffic (hidden()), and the
-    // JIT's blocks compiled meanwhile are dropped (melonDS patch 0091). Within ~2 s of a display capture the 3D frame
-    // is drawn again from the state put back (the capture would otherwise carry the frame ahead's 3D into the game's
-    // VRAM). False when it couldn't run: the picture is run_frame()'s then. runahead_ok(): whether it can (not with
-    // local wireless, on a DSi, or with melonDS's own 3D renderer on its thread).
+    // lag. Those frames are undone: no sound, no save writes, no microphone or network traffic (hidden()), but the
+    // game's firmware writes (the WFC settings) are saved, as the undo leaves the firmware as the game wrote it; and
+    // the JIT's blocks compiled meanwhile are dropped (melonDS patch 0091). Within ~2 s of a display capture the 3D
+    // frame is drawn again from the state put back (the capture would otherwise carry the frame ahead's 3D into the
+    // game's VRAM). False when it couldn't run: the picture is run_frame()'s then. runahead_ok(): whether it can (not
+    // with local wireless, on a DSi, or with melonDS's own 3D renderer on its thread).
     bool runahead_ok() const;
     bool run_ahead(int n, const std::function<void()>& before_last, const std::function<void()>& after_last);
     bool hidden() const { return hidden_; }
