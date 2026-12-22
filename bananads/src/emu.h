@@ -206,6 +206,7 @@ private:
     size_t ra_len_ = 0;
     bool hidden_ = false, ra_broken_ = false;
     bool ra_soft_threaded_ = false;  // render.renderer=soft with render.threaded: no run-ahead (emu.cpp)
+    bool ra_at_vblank_ = false;      // core.frame_at_vblank: no run-ahead (emu.cpp)
     uint32_t ra_captures_ = 0;   // GPU::CaptureFrames when last seen
     long ra_capture_at_ = -100000;  // frames_run_ then
     double ra_save_ms_ = 0, ra_load_ms_ = 0;
