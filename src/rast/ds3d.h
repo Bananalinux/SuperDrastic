@@ -76,6 +76,18 @@
 #define SYS_FRAMEBUF    0x1056c0    /* two output frames of NBINS * BIN_BYTES (reset_video_3d clears both) */
 #define SYS_PUBLISHED   0x34eb60    /* u64: the frame the compositor reads with threaded_3d */
 #define SYS_LAST        0x34eb68    /* u64: the frame last rendered (the source of the copy) */
+/* threaded_3d's handshake (rast.c, hook_start): threaded_3d_start(sys, skip) at line 215 latches the two registers and
+ * wakes the 3D thread; threaded_3d_wait(sys + SYS_FRAMEBUF) at vblank waits for it, then SYS_PUBLISHED = SYS_OUTPUT.
+ * update_frame_3d(sys, skip) is what threaded_3d=0 calls at line 215: the 4x or the 1x one, by the configuration. */
+#define DS_THREADED_3D_START  0x595a0
+#define DS_THREADED_3D_WAIT   0x59660
+#define DS_UPDATE_FRAME_3D    0x59580
+#define SYS_THREAD_START 0x34ec90   /* u8: started, not yet taken by the thread */
+#define SYS_ALPHA_REF    0x34eb44   /* u32: ALPHA_TEST_REF, 0 with the test off */
+#define SYS_DISP3DCNT_IO 0x360778   /* u32 */
+#define SYS_ALPHA_REF_IO 0x3607af   /* u8 */
+#define SYS_MEM          0x0        /* u64: the DS's memory and I/O registers */
+#define MEM_DISPCAPCNT   0x1b0d4    /* u32 */
 #define DS_SET_3D_VISIBILITY  0x3c2c0   /* render_scanline_set_3d_visibility(u8 bits[32], const u32 px[256]) */
 #define DS_UPDATE_FRAME_3D_4X 0x58f10   /* update_frame_3d_4x(sys, u32 skip) */
 #define DS_UPDATE_FRAME_3D_1X 0x52870   /* update_frame_3d_1x(sys, u32 skip) */

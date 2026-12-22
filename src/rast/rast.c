@@ -331,6 +331,36 @@ static void hook_setup(uint8_t *ctx, uint8_t *spans, uint8_t *poly, uint8_t *buf
     }
 }
 
+/* ---- threaded_3d and display capture ----
+ * With threaded_3d DraStic starts a frame's 3D on its own thread at line 215 (threaded_3d_start) and publishes it at
+ * the next vblank, so the 3D shown is a frame old. A game that captures its 3D gets the wrong frame: one that draws
+ * the two screens in turns has them swapped (Solatorobo's cutscenes), one that shows the capture gets black (Tales of
+ * Innocence's intro). While a game captures 3D the frame is rendered at line 215 and published at once instead, as
+ * DraStic does with threaded_3d off. DSFLIP_RAST_CAPSYNC=0 (RAST_CAPSYNC): never. */
+#define CAPSYNC_HOLD 60                 /* frames without a capture before the thread is used again */
+static void (*orig_start)(uint8_t *, uint32_t);
+static void hook_start(uint8_t *sys, uint32_t skip) {
+    static int hold;                    /* (the emulation thread only) */
+    uint32_t cap = U32(PTR(sys, SYS_MEM), MEM_DISPCAPCNT);
+    /* bit 31: on for the coming frame; source B alone (bits 29-30 = 1) is VRAM or the FIFO, without 3D */
+    if (cap >> 31 && (cap >> 29 & 3) != 1) {
+        if (!hold) {
+            static int told;
+            if (!told++) fprintf(stderr, "[rast] the game captures its 3D: drawn in step while it does\n");
+        }
+        hold = CAPSYNC_HOLD;
+    } else if (hold) hold--;
+    if (!hold) { orig_start(sys, skip); return; }
+    while (__atomic_load_n(sys + SYS_THREAD_START, __ATOMIC_ACQUIRE)) sched_yield();   /* the last start, not yet taken */
+    ((void (*)(uint8_t *))(ds_base + DS_THREADED_3D_WAIT))(sys + SYS_FRAMEBUF);
+    uint32_t cnt = U32(sys, SYS_DISP3DCNT_IO);                                         /* as threaded_3d_start latches them */
+    U32(sys, SYS_DISP3DCNT) = cnt;
+    U32(sys, SYS_ALPHA_REF) = cnt & 4 ? U8(sys, SYS_ALPHA_REF_IO) : 0;
+    ((void (*)(uint8_t *, uint32_t))(ds_base + DS_UPDATE_FRAME_3D))(sys, skip);
+    *(uint8_t **)(sys + SYS_PUBLISHED) = PTR(sys, SYS_OUTPUT);
+}
+static const uint32_t expect_start[4] = { 0xa9bc7bfd, 0x910003fd, 0xa90153f3, 0xaa0003f3 };
+
 /* the 3D resolution Gengis Engine draws at (2 or 3), 0 when it isn't drawing (off, or an unknown DraStic build);
  * cpugov.c keeps 3x's clock memory apart from 2x's */
 int rast_active_scale(void) { return mode == 1 && orig_render_bins ? rast_scale : 0; }
@@ -366,6 +396,11 @@ __attribute__((constructor)) static void rast_init(void) {
         else if (dump_dir) hr_frame = calloc(768 * 576, 4);
     }
     comp_init();                         /* the compositor's 3D visibility step (comp.c) */
+    { const char *t = getenv("DSFLIP_RAST_CAPSYNC"); if (!t) t = getenv("RAST_CAPSYNC");
+      if (!t || atoi(t)) {
+          orig_start = (void (*)(uint8_t *, uint32_t))rast_hook(DS_THREADED_3D_START, expect_start, (void *)hook_start);
+          if (!orig_start) fprintf(stderr, "[rast] unknown threaded_3d_start, captures left to it\n");
+      } }
     { Dl_info di; if (dladdr((void *)rast_init, &di)) fprintf(stderr, "[rast] librast base %p\n", di.dli_fbase); }
     fprintf(stderr, "[rast] Gengis Engine: hooked video_3d_render_bins_4x, mode %s, scale %d\n", e, rast_scale);
 }
