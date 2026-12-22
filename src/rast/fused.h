@@ -40,6 +40,8 @@ int f_run_4x(uint8_t *ctx, uint8_t *spans, uint8_t *poly, uint8_t *buf, unsigned
              unsigned flags, uint8_t *v0, int dmode, unsigned idx);
 int f_run(const layout_t *L, uint8_t *ctx, uint8_t *spans, uint8_t *poly, uint8_t *buf, unsigned line0,
           unsigned nlines, unsigned flags, uint8_t *v0, int dmode, unsigned idx);
+/* centre each textured span's texcoord sample by half an output pixel in texel steps (see fused.c) */
+void centre_texcoords(uint8_t *spans, unsigned sps, unsigned nlines, unsigned flags);
 void f_begin_frame(void);       /* per render thread, per frame: forgets the texture classifications */
 /* defer.c */
 extern int rast_defer, rast_texfilter;
