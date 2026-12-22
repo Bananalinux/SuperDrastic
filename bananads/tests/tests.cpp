@@ -1,4 +1,5 @@
-// Host tests for BananaDS's own parts (no ROM needed): settings, the Wi-Fi DNS bridge, the MAC, the mic gate.
+// Host tests for BananaDS's own parts (no ROM needed): settings, the Wi-Fi DNS bridge, the MAC, the mic gate, the
+// WFC settings.
 // Built and run by CMake's `ctest` (or ./bananads-tests).
 #include <cmath>
 #include <cstdio>
@@ -6,7 +7,13 @@
 #include <cstring>
 #include <vector>
 
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "Platform.h"
+#include "SPI_Firmware.h"
 #include "config.h"
+#include "emu.h"
 #include "ffspeed.h"
 #include "mic.h"
 #include "wifi.h"
@@ -183,6 +190,104 @@ static void test_mic() {
     }
 }
 
+static long file_size(const std::string& path) {
+    struct stat st;
+    return stat(path.c_str(), &st) == 0 ? (long)st.st_size : -1;
+}
+
+static void put_file(const std::string& path, const std::vector<uint8_t>& b) {
+    FILE* f = fopen(path.c_str(), "wb");
+    if (f) {
+        fwrite(b.data(), 1, b.size(), f);
+        fclose(f);
+    }
+}
+
+static bool has_id(const melonDS::Firmware& fw, const uint8_t* id) {
+    const auto& ap = fw.GetAccessPoints()[0];
+    return !memcmp(ap.NintendoWFCID, id, 6) && ap.Checksum == melonDS::CRC16(ap.Bytes, 0xFE, 0);
+}
+
+// The Nintendo WFC settings kept between sessions (BananaLinux #174): the game's write goes out the way the
+// firmware's writes do (Platform::WriteFirmware), the next session's firmware has it; a damaged file or one of the
+// wrong size is left out and the DS starts with fresh settings, as on its first start
+static void test_wfc() {
+    char dir[] = "/tmp/bananads-wfc-XXXXXX";
+    CHECK(mkdtemp(dir) != nullptr);
+    setenv("BANANADS_DATA", dir, 1);
+    const std::string path = std::string(dir) + "/wfcsettings.bin";
+    const uint8_t id[6] = {0x66, 0xdd, 0xbe, 0x04, 0x73, 0x0c};
+    Config cfg;
+    {
+        Emu e(cfg);
+        melonDS::Firmware fw(0);
+        e.load_wfc_settings(fw);  // no file yet
+        CHECK(file_size(path) == -1);
+        auto& ap = fw.GetAccessPoints()[0];  // the game's first WFC connection: a WFC ID in connection 1
+        memcpy(ap.NintendoWFCID, id, 6);
+        ap.UpdateChecksum();
+        const uint32_t off = fw.GetWifiAccessPointOffset();
+        melonDS::Platform::WriteFirmware(fw, off, fw.Length() - off, &e);
+        CHECK(file_size(path) == (long)kWfcSettingsSize);
+    }
+    std::vector<uint8_t> saved;
+    if (FILE* f = fopen(path.c_str(), "rb")) {
+        saved.resize(kWfcSettingsSize);
+        saved.resize(fread(saved.data(), 1, saved.size(), f));
+        fclose(f);
+    }
+    CHECK(saved.size() == kWfcSettingsSize);
+    {
+        Emu e(cfg);  // the next session
+        melonDS::Firmware fw(0);
+        e.load_wfc_settings(fw);
+        CHECK(has_id(fw, id));
+        melonDS::Firmware dsi(1);  // a DSi game's firmware too
+        Emu e2(cfg);
+        e2.load_wfc_settings(dsi);
+        CHECK(has_id(dsi, id));
+    }
+    const melonDS::Firmware fresh(0);
+    const auto& fresh_ap = fresh.GetAccessPoints()[0];
+    if (saved.size() == kWfcSettingsSize) {
+        std::vector<uint8_t> bad = saved;  // connection 1's bytes damaged (its checksum no longer matches)
+        bad[3 * 512 + 0x40] ^= 0x5a;
+        put_file(path, bad);
+        Emu e(cfg);
+        melonDS::Firmware fw(0);
+        e.load_wfc_settings(fw);
+        CHECK(!has_id(fw, id));
+        CHECK(!memcmp(fw.GetAccessPoints()[0].Bytes, fresh_ap.Bytes, sizeof fresh_ap.Bytes));
+    }
+    for (size_t n : {(size_t)0, (size_t)100, kWfcSettingsSize - 1, kWfcSettingsSize + 1}) {
+        std::vector<uint8_t> b = saved;  // cut short or too long: not this file at all
+        b.resize(n, 0);
+        put_file(path, b);
+        Emu e(cfg);
+        melonDS::Firmware fw(0);
+        e.load_wfc_settings(fw);
+        CHECK(!memcmp(fw.GetAccessPoints()[0].Bytes, fresh_ap.Bytes, sizeof fresh_ap.Bytes));
+        CHECK(file_size(path) == -1 && file_size(path + ".bad") == (long)n);  // set aside, not overwritten later
+    }
+    {
+        setenv("BANANADS_WIFI_WFC_SETTINGS", "off", 1);  // off: nothing read or written
+        put_file(path, saved);
+        Emu e(cfg);
+        melonDS::Firmware fw(0);
+        e.load_wfc_settings(fw);
+        CHECK(!has_id(fw, id));
+        unlink(path.c_str());
+        const uint32_t off = fw.GetWifiAccessPointOffset();
+        memcpy(fw.GetAccessPoints()[0].NintendoWFCID, id, 6);
+        melonDS::Platform::WriteFirmware(fw, off, fw.Length() - off, &e);
+        CHECK(file_size(path) == -1);
+        unsetenv("BANANADS_WIFI_WFC_SETTINGS");
+    }
+    unlink((path + ".bad").c_str());
+    rmdir(dir);
+    unsetenv("BANANADS_DATA");
+}
+
 // kms.ff_speed as the in-game menu saves it ("max" for Max) and as numbers (BananaLinux: Max came back as 2x)
 static void test_ff_speed() {
     CHECK(ff_speed_of("max") == 99);
@@ -199,6 +304,7 @@ int main() {
     test_wifi_names();
     test_dns_frames();
     test_mic();
+    test_wfc();
     test_ff_speed();
     if (fails) {
         fprintf(stderr, "%d check(s) failed\n", fails);

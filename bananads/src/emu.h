@@ -18,7 +18,7 @@
 #include "mic.h"
 #include "prof.h"
 
-namespace melonDS { class NDS; class Net; class BananaRenderer; }
+namespace melonDS { class NDS; class Net; class BananaRenderer; class Firmware; }
 
 namespace bananads {
 // with log.time: "[start] <what>" in the log, the start of a game timed step by step (platform.cpp)
@@ -105,14 +105,19 @@ public:
     // Run-ahead (runahead = 1 or 2, experimental): right after run_frame(), the state kept in memory, n more frames
     // run with the same buttons (the last one's picture is the one shown: before_last() points draw_into at it,
     // after_last() may copy it), and the state put back, so the game answers a press n frames sooner than its own
-    // lag. Those frames are undone: no sound, no save writes, no microphone or network traffic (hidden()), and the
-    // JIT's blocks compiled meanwhile are dropped (melonDS patch 0091). Within ~2 s of a display capture the 3D frame
-    // is drawn again from the state put back (the capture would otherwise carry the frame ahead's 3D into the game's
-    // VRAM). False when it couldn't run: the picture is run_frame()'s then. runahead_ok(): whether it can (not with
-    // local wireless, on a DSi, or with melonDS's own 3D renderer on its thread).
+    // lag. Those frames are undone: no sound, no save writes, no microphone or network traffic (hidden()), but the
+    // game's firmware writes (the WFC settings) are saved, as the undo leaves the firmware as the game wrote it; and
+    // the JIT's blocks compiled meanwhile are dropped (melonDS patch 0091). Within ~2 s of a display capture the 3D
+    // frame is drawn again from the state put back (the capture would otherwise carry the frame ahead's 3D into the
+    // game's VRAM). False when it couldn't run: the picture is run_frame()'s then. runahead_ok(): whether it can (not
+    // with local wireless, on a DSi, or with melonDS's own 3D renderer on its thread).
     bool runahead_ok() const;
     bool run_ahead(int n, const std::function<void()>& before_last, const std::function<void()>& after_last);
     bool hidden() const { return hidden_; }
+    // the generated firmware's WFC settings from wifi.wfc_settings (load_rom; after its UpdateChecksums)
+    void load_wfc_settings(melonDS::Firmware& fw);
+    // the game wrote the firmware (Platform::WriteFirmware): the WFC settings out to wifi.wfc_settings if changed
+    void write_firmware(const melonDS::Firmware& fw);
     double runahead_save_ms() const { return ra_save_ms_; }  // the last snapshot's save and load, ms
     double runahead_load_ms() const { return ra_load_ms_; }
     size_t runahead_bytes() const { return ra_len_; }
@@ -205,6 +210,8 @@ private:
     std::vector<uint8_t> ra_buf_;
     size_t ra_len_ = 0;
     bool hidden_ = false, ra_broken_ = false;
+    std::string wfc_path_;             // wifi.wfc_settings: where the WFC settings are kept ("" off)
+    std::vector<uint8_t> wfc_last_;    // the settings as last loaded or saved (a write that changes nothing: no file)
     bool ra_soft_threaded_ = false;  // render.renderer=soft with render.threaded: no run-ahead (emu.cpp)
     uint32_t ra_captures_ = 0;   // GPU::CaptureFrames when last seen
     long ra_capture_at_ = -100000;  // frames_run_ then
