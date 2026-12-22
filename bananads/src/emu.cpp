@@ -1519,7 +1519,10 @@ void Emu::load_wfc_settings(melonDS::Firmware& fw) {
 }
 
 void Emu::write_firmware(const melonDS::Firmware& fw) {
-    if (wfc_path_.empty() || hidden_) return;  // (a frame run ahead: written again when it runs for real)
+    // Also from a frame run ahead (hidden_), unlike write_save: melonDS's savestates leave the firmware out, so the
+    // run-ahead's undo keeps what the game wrote, and when the frame runs for real the game finds its WFC ID already
+    // there and doesn't write again. Skipped, the WFC settings were never saved with runahead=2 (BananaLinux #174).
+    if (wfc_path_.empty()) return;
     if (fw.GetHeader().Identifier != GENERATED_FIRMWARE_IDENTIFIER) return;  // (a real firmware isn't ours to keep)
     std::vector<uint8_t> now;
     if (!wfc_settings_get(fw, now) || now == wfc_last_) return;
