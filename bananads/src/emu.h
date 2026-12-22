@@ -113,6 +113,8 @@ public:
     bool runahead_ok() const;
     bool run_ahead(int n, const std::function<void()>& before_last, const std::function<void()>& after_last);
     bool hidden() const { return hidden_; }
+    // the generated firmware's WFC settings from wifi.wfc_settings (load_rom; after its UpdateChecksums)
+    void load_wfc_settings(melonDS::Firmware& fw);
     // the game wrote the firmware (Platform::WriteFirmware): the WFC settings out to wifi.wfc_settings if changed
     void write_firmware(const melonDS::Firmware& fw);
     double runahead_save_ms() const { return ra_save_ms_; }  // the last snapshot's save and load, ms
