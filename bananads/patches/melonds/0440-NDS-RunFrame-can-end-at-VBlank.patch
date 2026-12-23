@@ -6,6 +6,10 @@ three quarters into the run, and the picture that answers them was drawn in the 
 later than on a DS. With GPU.FrameAtVBlank a run stops right after the line-192 event (the VBlank IRQ raised, the
 picture handed over) and the next one goes on from there: the keys a frontend sets before a run are read at its
 start and answered in the same run. The same emulation; only where a run stops moves.
+
+melonDS's threaded software 3D renderer draws the frame's polygons again after a save or load (PostSavestate). Where
+VBlank starts those are the next frame's, which line 215 draws anyway: the extra frame's 192 lines were taken as the
+next frame's, and every picture after it was torn. It isn't drawn there.
 ---
 diff --git a/src/GPU.cpp b/src/GPU.cpp
 index d534a63..67cf29d 100644
@@ -71,6 +75,23 @@ index 8eaf0d2..9570757 100644
      u16 DispStat[2] {};
      u8 VRAMCNT[9] {};
      u8 VRAMSTAT = 0;
+diff --git a/src/GPU_Soft.cpp b/src/GPU_Soft.cpp
+--- a/src/GPU_Soft.cpp
++++ b/src/GPU_Soft.cpp
+@@ -80,7 +80,12 @@
+ void SoftRenderer::PostSavestate()
+ {
+     auto rend3d = dynamic_cast<SoftRenderer3D*>(Rend3D.get());
+-    if (rend3d->IsThreaded())
++    // (GPU.FrameAtVBlank, patch 0440: a state saved or loaded where VBlank starts (TotalScanlines = VBlankStop) has
++    // the frame's 3D lines all read and the next frame's polygons swapped in, to be drawn from line 215 as usual.
++    // Drawing them here as well posted 192 more lines and one more frame than anything waits for: from then on
++    // GetLine took the next frames' lines without waiting while the render thread was still clearing and drawing
++    // them, and every picture after the save or load came out torn)
++    if (rend3d->IsThreaded() && GPU.TotalScanlines != GPU::VBlankStop)
+         rend3d->EnableRenderThread();
+ }
+ 
 diff --git a/src/NDS.cpp b/src/NDS.cpp
 index e0ba3ab..06c9e00 100644
 --- a/src/NDS.cpp
