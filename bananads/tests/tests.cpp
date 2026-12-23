@@ -6,6 +6,7 @@
 #include <cstring>
 #include <vector>
 
+#include "NDS.h"
 #include "config.h"
 #include "ffspeed.h"
 #include "mic.h"
@@ -229,8 +230,67 @@ static void test_ff_speed() {
     CHECK(ff_speed_of("fast") == 2);
 }
 
+#if defined(JIT_ENABLED) && !defined(BANANADS_JIT)
+// melonDS #2816: Thumb's PC-relative LDR reads a word-aligned literal even at PC = 2 mod 4.
+// Compiling a block interprets it once; enter it again to exercise the generated load.
+static void test_thumb_literals() {
+    using melonDS::CPUExecuteMode;
+    auto nds = std::make_unique<melonDS::NDS>();
+    nds->Reset();
+    // Execute the ARM9 directly. Normally RunFrame sets the console for JIT memory accesses.
+    auto* previous = melonDS::NDS::Current;
+    melonDS::NDS::Current = nds.get();
+    nds->CurCPU = 0;
+    CHECK(nds->IsJITEnabled());
+    CHECK(nds->JIT.LiteralOptimizationsEnabled());
+    auto& cpu = nds->ARM9;
+    for (uint32_t offset : {0u, 2u}) {
+        const uint32_t base = 0x02001000 + offset * 0x100;
+        const uint32_t pool = base + 64;
+        // ldr r0, [pc, #60]; b .  (preceded by a nop in the halfword-offset case)
+        cpu.DataWrite32(base, offset ? 0x480f46c0 : 0xe7fe480f);
+        cpu.DataWrite32(base + 4, 0xe7fee7fe);
+        auto load = [&](bool jit) {
+            cpu.R[0] = 0;
+            cpu.JumpTo((base + offset) | 1);
+            nds->ARM9Target = nds->ARM9Timestamp + 128;
+            if (jit) cpu.Execute<CPUExecuteMode::JIT>();
+            else cpu.Execute<CPUExecuteMode::Interpreter>();
+            return cpu.R[0];
+        };
+        for (uint32_t value : {0x12345678u, 0x4a8u, 0x76543210u}) {
+            cpu.DataWrite32(pool, value);
+            CHECK(load(false) == value);
+            CHECK(load(true) == value);
+            uint32_t actual = load(true);
+            if (actual != value)
+                fprintf(stderr, "Thumb LDR at +%u: compiled %#x, expected %#x\n", offset, actual, value);
+            CHECK(actual == value);
+        }
+    }
+    // ARM code's literals, unchanged by the Thumb fix: ldr r0, [pc, #56]; b .
+    const uint32_t base = 0x02002000;
+    cpu.DataWrite32(base, 0xe59f0038);
+    cpu.DataWrite32(base + 4, 0xeafffffe);
+    for (uint32_t value : {0x12345678u, 0x4a8u, 0x76543210u}) {
+        cpu.DataWrite32(base + 64, value);
+        for (int run = 0; run < 2; run++) {  // compile, then the compiled block
+            cpu.R[0] = 0;
+            cpu.JumpTo(base);
+            nds->ARM9Target = nds->ARM9Timestamp + 128;
+            cpu.Execute<CPUExecuteMode::JIT>();
+            CHECK(cpu.R[0] == value);
+        }
+    }
+    melonDS::NDS::Current = previous;
+}
+#endif
+
 int main() {
     test_config();
+#if defined(JIT_ENABLED) && !defined(BANANADS_JIT)
+    test_thumb_literals();
+#endif
     test_wifi_names();
     test_dns_frames();
     test_mic();

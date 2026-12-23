@@ -1,0 +1,56 @@
+Subject: [PATCH] ARMJIT: a Thumb PC-relative load whose literal was invalidated reads the right address
+
+melonDS-emu/melonDS#2816. Once a literal is in InvalidLiterals, T_Comp_LoadPCRel falls back to Comp_MemAccess.
+
+Both compilers: the fallback tried the literal again at R15 + imm, not (R15 & ~2) + imm. For an instruction at
+2 mod 4 that is another key, so the stale check missed and a rotated constant was compiled in (0x4a8 as 0x4a80000).
+The x64 half is the fix proposed in #2816.
+
+ARM64 only, and not in #2816: the load itself took its base from MapReg(15), but with literal optimizations
+ARMInstrInfo leaves R15 out of a Thumb LDR_PCREL's source registers, so it has no host register and the load read
+from about address 0, word-aligned instructions included. R15 is a constant here, as x64 has it. Umberto-DEV had found
+both ARM64 halves before (melonDS #2746 and #2747, closed unmerged), with R15 made a source register instead.
+
+diff --git a/src/ARMJIT_x64/ARMJIT_LoadStore.cpp b/src/ARMJIT_x64/ARMJIT_LoadStore.cpp
+--- a/src/ARMJIT_x64/ARMJIT_LoadStore.cpp
++++ b/src/ARMJIT_x64/ARMJIT_LoadStore.cpp
+@@ -121,7 +121,7 @@
+ 
+     if (NDS.JIT.LiteralOptimizationsEnabled() && rn == 15 && rd != 15 && op2.IsImm && !(flags & (memop_Post|memop_Store|memop_Writeback)))
+     {
+-        u32 addr = R15 + op2.Imm * ((flags & memop_SubtractOffset) ? -1 : 1);
++        u32 addr = (Thumb ? R15 & ~0x2 : R15) + op2.Imm * ((flags & memop_SubtractOffset) ? -1 : 1);
+ 
+         if (Comp_MemLoadLiteral(size, flags & memop_SignExtend, rd, addr))
+             return;
+diff --git a/src/ARMJIT_A64/ARMJIT_LoadStore.cpp b/src/ARMJIT_A64/ARMJIT_LoadStore.cpp
+--- a/src/ARMJIT_A64/ARMJIT_LoadStore.cpp
++++ b/src/ARMJIT_A64/ARMJIT_LoadStore.cpp
+@@ -120,7 +120,7 @@
+ 
+     if (NDS.JIT.LiteralOptimizationsEnabled() && rn == 15 && rd != 15 && offset.IsImm && !(flags & (memop_Post|memop_Store|memop_Writeback)))
+     {
+-        u32 addr = R15 + offset.Imm * ((flags & memop_SubtractOffset) ? -1 : 1);
++        u32 addr = (Thumb ? R15 & ~0x2 : R15) + offset.Imm * ((flags & memop_SubtractOffset) ? -1 : 1);
+         
+         if (Comp_MemLoadLiteral(size, flags & memop_SignExtend, rd, addr))
+             return;
+@@ -132,13 +132,16 @@
+         Comp_AddCycles_CDI();
+ 
+     ARM64Reg rdMapped = MapReg(rd);
+-    ARM64Reg rnMapped = MapReg(rn);
++    ARM64Reg rnMapped;
+ 
+     if (Thumb && rn == 15)
+     {
+-        ANDI2R(W3, rnMapped, ~2);
++        // with literal optimizations R15 isn't among the instruction's source registers: no host register holds it
++        MOVI2R(W3, R15 & ~0x2);
+         rnMapped = W3;
+     }
++    else
++        rnMapped = MapReg(rn);
+ 
+     if (flags & memop_Store && flags & (memop_Post|memop_Writeback) && rd == rn)
+     {
