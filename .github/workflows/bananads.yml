@@ -47,6 +47,67 @@ jobs:
             done
             for f in direct-off/*.ppm; do cmp $f direct-on/${f#direct-off/}; done
           done
+      - name: core.frame_at_vblank (runs end where VBlank starts) gives the same pictures, and a press shows a frame sooner
+        run: |
+          # run N draws frame N either way (the first run with it on is lines 0-191 only), so with no keys the pictures
+          # are the same. At 2x the 2D thread draws the lines from Gengis's own 3D rows (render.3d_share) while the next
+          # 3D frame is drawn into the other buffer: a wait for the wrong frame's lines
+          # (BananaRenderer::Start3DRendering) shows as a 3D layer from the wrong frame.
+          # Two ways: the JIT straight through, and the interpreter with a save and load where the run stopped (line 263
+          # with it off, 192 with it on). A load resets the JIT, whose blocks are then cut from wherever the CPUs are,
+          # and its cycle counts per block with them: two loads at different lines drift apart (dsstress-L5, near its
+          # frame's limit, dropped a frame differently 130 frames on), the emulation itself the same. The interpreter
+          # has no blocks: where it loads changes nothing
+          for rom in stressrom/out/dsstress-L5.nds bananads/tests/ds2dtest/ds2dtest.nds; do
+            for scale in 1 2; do
+              for how in "jit=on headless.reload_at=-1" "jit=off headless.reload_at=120"; do
+                for v in off on; do
+                  rm -rf vbl-$v; mkdir -p vbl-$v
+                  ./build-pc/bananads --frontend headless --set headless.frames=300 --set headless.dump_dir=vbl-$v \
+                    --set headless.dump_every=50 --set headless.direct=on --set ${how% *} --set ${how#* } \
+                    --set render.scale=$scale --set core.frame_at_vblank=$v --set save.dir=vbl-$v --set wifi.dns=off \
+                    --set resume.on_start=off $rom > vbl-$v/log.txt 2>&1
+                  grep -q '300 frames' vbl-$v/log.txt
+                done
+                grep -q 'frames end at VBlank' vbl-on/log.txt
+                for f in vbl-off/*.ppm; do cmp $f vbl-on/${f#vbl-off/} || { echo "differ: $rom, ${scale}x, $how"; exit 1; }; done
+              done
+            done
+          done
+          # a state saved with it on (stopped where VBlank starts) and loaded with it off: the first run after the load
+          # draws a whole picture (patch 0440), not VBlank alone (which left the frontend's buffer as it was: old, or
+          # here 0xDEADBEEF), so each frame after the load is the one a run with it off all along shows 120 frames on.
+          # (headless.reload_at saves slot 3; copied to the resume state, resume.on_start loads it at the start. The
+          # interpreter: the reference never loads, and a load resets the JIT, see above)
+          rm -rf vbl-mix vbl-ref; mkdir -p vbl-mix vbl-ref
+          ./build-pc/bananads --frontend headless --set headless.frames=120 --set headless.dump_every=0 \
+            --set headless.reload_at=120 --set core.frame_at_vblank=on --set jit=off --set save.dir=vbl-mix --set wifi.dns=off \
+            --set resume.on_start=off stressrom/out/dsstress-L5.nds > vbl-mix/save.txt 2>&1
+          st=$(ls vbl-mix/*.3.mst); cp "$st" "${st%.3.mst}.resume.mst"
+          ./build-pc/bananads --frontend headless --set headless.frames=5 --set headless.dump_dir=vbl-mix \
+            --set headless.dump_every=1 --set headless.direct=on --set core.frame_at_vblank=off --set jit=off --set save.dir=vbl-mix \
+            --set wifi.dns=off --set resume.on_start=on stressrom/out/dsstress-L5.nds > vbl-mix/load.txt 2>&1
+          grep -q 'resumed where the last session quit' vbl-mix/load.txt
+          ./build-pc/bananads --frontend headless --set headless.frames=125 --set headless.dump_dir=vbl-ref \
+            --set headless.dump_every=1 --set headless.direct=on --set core.frame_at_vblank=off --set jit=off --set save.dir=vbl-ref \
+            --set wifi.dns=off --set resume.on_start=off stressrom/out/dsstress-L5.nds > vbl-ref/log.txt 2>&1
+          for j in 1 2 3 4 5; do cmp vbl-mix/frame$j.ppm vbl-ref/frame$((120 + j)).ppm; done
+          # vblanklag reads A at VBlank's start and turns the screen red in the next frame, as games do
+          python3 bananads/tests/vblanklag/build.py
+          for v in off on; do
+            rm -rf lag-$v; mkdir -p lag-$v
+            ./build-pc/bananads --frontend headless --set headless.frames=40 --set headless.dump_dir=lag-$v \
+              --set headless.dump_every=1 --set headless.input=20:a:10 --set core.frame_at_vblank=$v \
+              --set save.dir=lag-$v --set wifi.dns=off --set resume.on_start=off \
+              bananads/tests/vblanklag/vblanklag.nds > lag-$v/log.txt 2>&1
+            grep -q '40 frames' lag-$v/log.txt
+          done
+          python3 -I bananads/tests/vblanklag/check.py lag-off lag-on
+          # run-ahead stays off with it
+          ./build-pc/bananads --frontend headless --set headless.frames=60 --set runahead=1 --set core.frame_at_vblank=on \
+            --set save.dir=lag-on --set wifi.dns=off --set resume.on_start=off bananads/tests/vblanklag/vblanklag.nds \
+            > lag-on/ahead.txt 2>&1
+          grep -q 'run-ahead 1: 0 of 60 frames' lag-on/ahead.txt
       - name: Differential harness (the interpreter against itself must match)
         run: ./build-pc/bananads-difftest --frames 120 --b jit=off stressrom/out/dsstress-L3.nds
       - name: aarch64 build
@@ -59,6 +120,16 @@ jobs:
           qemu-aarch64 -L /usr/aarch64-linux-gnu build-a64/bananads-tests
           qemu-aarch64 -L /usr/aarch64-linux-gnu build-a64/bananads --frontend headless --set headless.frames=120 \
             --set save.dir=smoke --set wifi.dns=off stressrom/out/dsstress-L5.nds 2>&1 | grep '120 frames'
+          # core.frame_at_vblank through the JIT's slice loop (core.fast_loop): a press a frame sooner here too
+          for v in off on; do
+            rm -rf lag64-$v; mkdir -p lag64-$v
+            qemu-aarch64 -L /usr/aarch64-linux-gnu build-a64/bananads --frontend headless --set headless.frames=40 \
+              --set headless.dump_dir=lag64-$v --set headless.dump_every=1 --set headless.input=20:a:10 \
+              --set core.frame_at_vblank=$v --set save.dir=lag64-$v --set wifi.dns=off --set resume.on_start=off \
+              bananads/tests/vblanklag/vblanklag.nds > lag64-$v/log.txt 2>&1
+            grep -q '40 frames' lag64-$v/log.txt
+          done
+          python3 -I bananads/tests/vblanklag/check.py lag64-off lag64-on
       - name: BananaJIT (aarch64, qemu) gives the interpreter's pictures
         run: |
           PKG_CONFIG_LIBDIR=/nonexistent cmake -S bananads -B build-bj \

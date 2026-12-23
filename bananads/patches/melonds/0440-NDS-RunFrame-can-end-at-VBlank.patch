@@ -1,0 +1,157 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH] NDS: RunFrame can end where VBlank starts (GPU.FrameAtVBlank, core.frame_at_vblank)
+
+A run of RunFrame went from line 0 to the end of line 262. DS games read the keys when VBlank starts (line 192),
+three quarters into the run, and the picture that answers them was drawn in the next run's lines 0-191: a frame
+later than on a DS. With GPU.FrameAtVBlank a run stops right after the line-192 event (the VBlank IRQ raised, the
+picture handed over) and the next one goes on from there: the keys a frontend sets before a run are read at its
+start and answered in the same run. The same emulation; only where a run stops moves.
+
+melonDS's threaded software 3D renderer draws the frame's polygons again after a save or load (PostSavestate). Where
+VBlank starts those are the next frame's, which line 215 draws anyway: the extra frame's 192 lines were taken as the
+next frame's, and every picture after it was torn. It isn't drawn there.
+---
+diff --git a/src/GPU.cpp b/src/GPU.cpp
+index d534a63..67cf29d 100644
+--- a/src/GPU.cpp
++++ b/src/GPU.cpp
+@@ -134,6 +134,7 @@ void GPU::Reset() noexcept
+     VCountOverride = false;
+     NextVCount = 0;
+     TotalScanlines = 0;
++    VBlankSwapped = false;
+ 
+     DispStat[0] = 0;
+     DispStat[1] = 0;
+@@ -1193,7 +1194,11 @@ void GPU::StartHBlank(u32 line) noexcept
+ 
+ void GPU::FinishFrame(u32 lines) noexcept
+ {
+-    Rend->SwapBuffers();
++    // (FrameAtVBlank: the picture went out at line 192 already; a frame whose VCount never reached 192, a game
++    // writing VCOUNT, still swaps here)
++    if (!VBlankSwapped)
++        Rend->SwapBuffers();
++    VBlankSwapped = false;
+ 
+     TotalScanlines = lines;
+ 
+@@ -1315,6 +1320,16 @@ void GPU::StartScanline(u32 line) noexcept
+             CaptureCnt &= ~(1<<31);
+             CaptureEnable = false;
+         }
++
++        if (FrameAtVBlank && !VBlankSwapped)
++        {
++            // lines 0-191 are drawn (and the 3D frame finished, above): the picture goes out, and the run stops
++            // here, the VBlank IRQ raised but not yet taken, so the keys set before the next run are the ones the
++            // game's VBlank code reads (RunFrame goes on from here)
++            Rend->SwapBuffers();
++            VBlankSwapped = true;
++            TotalScanlines = VBlankStop;
++        }
+     }
+     else if (VCount == 262)
+     {
+diff --git a/src/GPU.h b/src/GPU.h
+index 8eaf0d2..9570757 100644
+--- a/src/GPU.h
++++ b/src/GPU.h
+@@ -807,6 +807,17 @@ public:
+ 
+     u16 VCount = 0;
+     u16 TotalScanlines = 0;
++    // FrameAtVBlank (BananaDS core.frame_at_vblank, patch 0440): a run of RunFrame ends when VBlank starts (VCount
++    // 192), right after the VBlank IRQ is raised and the finished picture handed over (SwapBuffers), and the next run
++    // goes on from there: the rest of VBlank, then the next frame's lines 0-191. The keys a frontend sets before a run
++    // are then read by the game's VBlank handler at the run's start, and the picture that answers them is drawn in the
++    // same run: a press shows a frame sooner than with runs from line 0 to line 262, where the game read the keys
++    // three quarters into the run and answered in the next. The emulation is the same; only where a run stops moves.
++    // TotalScanlines = VBlankStop marks a run that stopped there (it is in savestates, so a state saved there goes on
++    // from there, either way). A frontend's choice, not the game's state.
++    static constexpr u16 VBlankStop = 192;
++    bool FrameAtVBlank = false;
++    bool VBlankSwapped = false;  // SwapBuffers done at this frame's VBlank start: FinishFrame doesn't swap again
+     u16 DispStat[2] {};
+     u8 VRAMCNT[9] {};
+     u8 VRAMSTAT = 0;
+diff --git a/src/GPU_Soft.cpp b/src/GPU_Soft.cpp
+--- a/src/GPU_Soft.cpp
++++ b/src/GPU_Soft.cpp
+@@ -80,7 +80,12 @@
+ void SoftRenderer::PostSavestate()
+ {
+     auto rend3d = dynamic_cast<SoftRenderer3D*>(Rend3D.get());
+-    if (rend3d->IsThreaded())
++    // (GPU.FrameAtVBlank, patch 0440: a state saved or loaded where VBlank starts (TotalScanlines = VBlankStop) has
++    // the frame's 3D lines all read and the next frame's polygons swapped in, to be drawn from line 215 as usual.
++    // Drawing them here as well posted 192 more lines and one more frame than anything waits for: from then on
++    // GetLine took the next frames' lines without waiting while the render thread was still clearing and drawing
++    // them, and every picture after the save or load came out torn)
++    if (rend3d->IsThreaded() && GPU.TotalScanlines != GPU::VBlankStop)
+         rend3d->EnableRenderThread();
+ }
+ 
+diff --git a/src/NDS.cpp b/src/NDS.cpp
+index e0ba3ab..06c9e00 100644
+--- a/src/NDS.cpp
++++ b/src/NDS.cpp
+@@ -1088,6 +1088,19 @@ u32 NDS::RunFrame()
+ 
+     FrameStartTimestamp = SysTimestamp;
+ 
++    // GPU.FrameAtVBlank (patch 0440): the last run stopped where VBlank starts (TotalScanlines = VBlankStop; a
++    // savestate keeps it): this one goes on from there, without StartFrame, through VBlank to the frame's end, and on
++    // through the next frame's lines: to its VBlank start with FrameAtVBlank, to its end without (a state saved with
++    // FrameAtVBlank loaded with it off: a run of VBlank alone would draw no line, and the frontend would show the
++    // buffer it gave that run, old or black, for a frame). A run from line 0 (the first, or after a reset or a state
++    // saved at a frame's end) stops at the first of VBlank's start and the frame's end, so the first run after a game
++    // starts is lines 0-191 only and nothing is run ahead of it. A run crosses at most one frame end: a game whose
++    // VCount skips 192 (VCOUNT writes) still gets a run a frame.
++    const bool atVBlank = GPU.TotalScanlines == GPU::VBlankStop;
++    bool resume = atVBlank;
++    bool mayCross = atVBlank;
++    GPU.VBlankSwapped = atVBlank;   // (that VBlank's picture went out when the run stopped there)
++
+     GPU.TotalScanlines = 0;
+ 
+     LagFrameFlag = true;
+@@ -1102,6 +1115,8 @@ u32 NDS::RunFrame()
+             // we still need to run the RTC during this mode
+             // we also keep outputting audio, so that frontends using audio sync don't skyrocket to 1000+FPS
+ 
++            mayCross = false;   // (patch 0440: a blank frame of sleep is the run's frame, as before)
++
+             while (Running && (SysTimestamp < frametarget))
+             {
+                 u64 target = NextTargetSleep();
+@@ -1139,11 +1154,12 @@ u32 NDS::RunFrame()
+                 ARM7.CheckGdbIncoming();
+             }
+ 
+-            if (!(CPUStop & CPUStop_Wakeup))
++            if (!(CPUStop & CPUStop_Wakeup) && !resume)
+             {
+                 GPU.StartFrame();
+             }
+             CPUStop &= ~CPUStop_Wakeup;
++            resume = false;
+ 
+ #ifdef JIT_ENABLED
+             if (cpuMode == CPUExecuteMode::JIT && FastLoop && FastSched)
+@@ -1224,6 +1240,15 @@ u32 NDS::RunFrame()
+         if (GPU.TotalScanlines == 0)
+             continue;
+ 
++        if (mayCross && GPU.TotalScanlines != GPU::VBlankStop)
++        {
++            // (the frame's end, from VBlank's start: on into the next frame, to its VBlank start with FrameAtVBlank,
++            // to its end without)
++            mayCross = false;
++            GPU.TotalScanlines = 0;
++            continue;
++        }
++
+ #ifdef DEBUG_CHECK_DESYNC
+         Log(LogLevel::Debug, "[%08X%08X] ARM9=%ld, ARM7=%ld, GPU=%ld\n",
+             (u32)(SysTimestamp>>32), (u32)SysTimestamp,

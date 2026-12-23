@@ -2120,12 +2120,15 @@ void BananaRenderer::WaitFence(u32 fence) const
 }
 
 // the next frame's 3D: Gengis draws it into the rows the frame before last showed (render.3d_share), which that
-// frame's jobs may still read with render.2d_lazy
+// frame's jobs may still read with render.2d_lazy. That frame's jobs end at FenceCur when this frame swaps at its end
+// (line 263), at FencePrev when it swapped where VBlank starts (core.frame_at_vblank, melonDS patch 0440: FenceCur is
+// then this frame's own jobs, whose rows aren't touched; waiting for them stalled the emulator at line 215 until the
+// 2D thread had drawn the whole frame, which it used to finish during VBlank alongside the emulator)
 void BananaRenderer::Start3DRendering()
 {
     FlushPending();
     if (LazyFrames)
-        WaitFence(FenceCur);
+        WaitFence(GPU.VBlankSwapped ? FencePrev : FenceCur);
     SoftRenderer::Start3DRendering();
 }
 

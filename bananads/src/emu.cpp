@@ -1171,6 +1171,14 @@ bool Emu::load_rom(const std::string& path) {
     // jit.divblock: an STM onto the divider's or the square root's parameters starts the unit once, not once per word
     // (melonDS patch 0122; exact, default on)
     nds_->DivSqrtBlock = cfg_.flag("jit.divblock", true);
+    // core.frame_at_vblank (experimental, off by default): each run of a frame ends where VBlank starts, not after
+    // line 262, so the keys set before a run are the ones the game reads at its start, and the picture that answers
+    // them comes out at that run's end: a press shows a frame sooner (melonDS patch 0440). Run-ahead stays off with it
+    // (its redraw after the load is for a snapshot at a frame's end)
+    nds_->GPU.FrameAtVBlank = cfg_.flag("core.frame_at_vblank", false);
+    ra_at_vblank_ = nds_->GPU.FrameAtVBlank;
+    if (nds_->GPU.FrameAtVBlank)
+        Log(LogLevel::Info, "[emu] frames end at VBlank (experimental): a press shows a frame sooner; no run-ahead\n");
 
     RendererSettings rs{};
     rs.ScaleFactor = 1;
@@ -1419,7 +1427,7 @@ void Emu::note_capture() {
     }
 }
 
-bool Emu::runahead_ok() const { return !ra_broken_ && !ra_soft_threaded_ && nds_ && !local_ && nds_->ConsoleType == 0; }
+bool Emu::runahead_ok() const { return !ra_broken_ && !ra_soft_threaded_ && !ra_at_vblank_ && nds_ && !local_ && nds_->ConsoleType == 0; }
 
 bool Emu::run_ahead(int n, const std::function<void()>& before_last, const std::function<void()>& after_last) {
     if (n < 1 || !runahead_ok()) return false;
