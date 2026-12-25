@@ -1725,6 +1725,8 @@ static int mh_battery(void*, int* charging) {
 }
 static int mh_save(void* c, int slot) {
     cpugov_boost(3000);
+    // (0 once the state is handed to the writer's thread: a write that fails after shows "Couldn't save slot N" from
+    // the game's loop, take_state_error)
     return ((MenuHost*)c)->emu->save_state(slot) ? 0 : -1;
 }
 static int mh_load(void* c, int slot) {
@@ -1732,6 +1734,9 @@ static int mh_load(void* c, int slot) {
     return ((MenuHost*)c)->emu->load_state(slot) ? 0 : -1;
 }
 static void mh_state_file(void* c, int slot, char* out, int n) {
+    // (the menu reads the slot's date and picture next: a save of it still being written finished first, so its
+    // picture isn't the old one kept under the new date)
+    ((MenuHost*)c)->emu->wait_state(slot);
     snprintf(out, n, "%s", ((MenuHost*)c)->emu->state_path(slot).c_str());
 }
 static void mh_quit(void* c) { ((MenuHost*)c)->quit = true; }
@@ -2265,13 +2270,21 @@ int run_kms(Emu& emu, const Config& cfg) {
                 aim = 0;  // (kms.lowlat: aimed again from now, not from before the menu)
                 continue;
             }
-            // F + R / F + L: a pop-up once the state is written or read, as the menu's own say it
+            // F + R / F + L: a pop-up as the menu's own say it. A save's once the state is made and handed to the
+            // writer's thread (its file is written there, after this); a load's once the state is read
             if (int s = in_save.exchange(0)) {
                 cpugov_boost(3000);
                 char l1[64];
                 if (emu.save_state(s)) snprintf(l1, sizeof l1, "Saved to slot %d", s);
                 else snprintf(l1, sizeof l1, "Couldn't save");
                 bmenu_popup(l1, bmenu_game(), 2500);
+            }
+            // a slot's file that the writer's thread then couldn't write (a full or read-only card), from F + R or
+            // the menu's Save: "Saved to slot N" was already shown, so this one says it wasn't (after the menu closes)
+            if (int s = emu.take_state_error(); s > 0) {
+                char l1[64];
+                snprintf(l1, sizeof l1, "Couldn't save slot %d", s);
+                bmenu_popup(l1, "the card may be full", 2500);
             }
             if (int s = in_load.exchange(0)) {
                 cpugov_boost(3000);
