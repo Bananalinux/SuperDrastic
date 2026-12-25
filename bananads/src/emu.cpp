@@ -97,23 +97,17 @@ static bool read_file(const std::string& path, std::vector<uint8_t>& out) {
     return n == 0 || (bool)f.read((char*)out.data(), n);  // in one read: a 128 MB ROM byte by byte took seconds
 }
 
-// Write next to it, then rename: a save is never half written, whatever happens to the power.
-static bool write_file_atomic(const std::string& path, const void* data, size_t n) {
-    std::string tmp = path + ".tmp";
-    FILE* f = fopen(tmp.c_str(), "wb");
-    if (!f) return false;
-    bool ok = fwrite(data, 1, n, f) == n && fflush(f) == 0 && fsync(fileno(f)) == 0;
-    ok = (fclose(f) == 0) && ok;
-    return ok && rename(tmp.c_str(), path.c_str()) == 0;
-}
-
 static uint64_t now_us() {
     timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
 }
 
-Emu::Emu(const Config& cfg) : cfg_(cfg) {
+Emu::Emu(const Config& cfg)
+    : cfg_(cfg), state_writer_([] {
+          pthread_setname_np(pthread_self(), "bds-state");
+          sched_off_emu_core();
+      }) {
     MicTuning mt;
     mt.gain = cfg.real("mic.gain", mt.gain);
     mt.threshold = cfg.real("mic.threshold", mt.threshold);
@@ -129,6 +123,8 @@ void Emu::shutdown() {
     if (shut_) return;
     shut_ = true;
     if (prof_) prof_->finish();  // (its report: the emulator's thread is done by now)
+    state_writer_.flush();  // the quit's resume state (and a slot saved just before) on disk before the process goes
+    start_mark("quit: states written");
     flush_save(true);
     start_mark("quit: save written");
     if (nds_ && !tap_path_.empty()) {
@@ -1687,33 +1683,70 @@ std::string Emu::state_path(int slot) const {
     return dir + "/" + game_ + (slot == 0 ? ".resume" : "." + std::to_string(slot)) + ".mst";
 }
 
+// The state is made here, on the caller's thread (the emulator's, or the menu's or the quit's with the emulator
+// stopped), because it reads the console; its file and its picture are written and fsynced on state_writer_'s
+// thread. On a slow SD card that write took longer than a frame, and the game stood still (frames repeated or dropped)
+// until it was done. The bytes on disk are the same; true means the state was made and handed over. A write that
+// fails is logged and its slot kept for take_state_error (the frontend's "Couldn't save slot N").
 bool Emu::save_state(int slot) {
-    Savestate st;
-    if (st.Error) return false;
-    nds_->DoSavestate(&st);
-    if (st.Error) return false;
+    const uint64_t t0 = now_us();
+    auto st = std::make_shared<Savestate>();
+    if (st->Error) return false;
+    nds_->DoSavestate(st.get());
+    if (st->Error) return false;
     std::string p = state_path(slot);
     mkdirs(p.substr(0, p.find_last_of('/')));
-    if (!write_file_atomic(p, st.Buffer(), st.Length())) return false;
+    // the writer keeps the Savestate (its buffer, up to its 32 MB) until the file is written, then frees it there
+    const void* bytes = st->Buffer();
+    const size_t n = st->Length();
     // Both screens beside it, for the in-game menu's slot pictures (256x384 XRGB8888, top over bottom).
-    std::vector<uint32_t> pic(256 * 384);
+    auto pic = std::make_shared<std::vector<uint32_t>>(256 * 384);
+    uint32_t* px = pic->data();
     const int s = scale_;  // (at 2x every other pixel of every other row; 3x every third)
     const bool p16 = frame_565();   // (kms.rgb565: the 4x pictures are RGB565)
     const uint16_t *t16 = (const uint16_t*)top(), *b16 = (const uint16_t*)bottom();
     for (int y = 0; y < 192; y++)
         for (int x = 0; x < 256; x++) {
             const size_t i = (size_t)(y * 256 * s + x) * s;
-            pic[y * 256 + x] = p16 ? px565(t16[i]) : top()[i];
-            pic[(192 + y) * 256 + x] = p16 ? px565(b16[i]) : bottom()[i];
+            px[y * 256 + x] = p16 ? px565(t16[i]) : top()[i];
+            px[(192 + y) * 256 + x] = p16 ? px565(b16[i]) : bottom()[i];
         }
-    write_file_atomic(p + ".pic", pic.data(), pic.size() * 4);
-    Log(LogLevel::Info, "[emu] state saved: %s\n", p.c_str());
+    const std::string pp = p + ".pic";
+    const size_t pn = pic->size() * 4;  // (taken before pic is handed over: an argument's order isn't fixed)
+    // the picture only once the state is on disk (as before, when a failed state write returned first): never a new
+    // picture beside an old state, nor before its state. A failed state write is kept for the frontend's notice
+    state_writer_.write_pair(
+        p, bytes, n, std::move(st), pp, px, pn, std::move(pic),
+        [this, p, slot](bool ok, double ms, int err) {
+            if (ok) Log(LogLevel::Info, "[emu] state written: %s (%.0f ms, on the writer's thread)\n", p.c_str(), ms);
+            else {
+                Log(LogLevel::Error, "[emu] couldn't write %s: %s\n", p.c_str(), error_text(err).c_str());
+                state_error_.store(slot, std::memory_order_release);
+            }
+        },
+        [pp](bool ok, double, int err) {
+            if (!ok) Log(LogLevel::Warn, "[emu] couldn't write %s: %s\n", pp.c_str(), error_text(err).c_str());
+        });
+    Log(LogLevel::Info, "[emu] state saved: %s (%.1f ms on this thread, %.1f MB)\n", p.c_str(),
+        (now_us() - t0) / 1000.0, n / 1048576.0);
     return true;
+}
+
+int Emu::take_state_error() {
+    if (state_error_.load(std::memory_order_relaxed) < 0) return -1;  // (each frame: a load, no write)
+    return state_error_.exchange(-1, std::memory_order_acquire);
+}
+
+void Emu::wait_state(int slot) {
+    const std::string p = state_path(slot);
+    state_writer_.wait(p);
+    state_writer_.wait(p + ".pic");
 }
 
 bool Emu::load_state(int slot) {
     std::vector<uint8_t> buf;
     std::string p = state_path(slot);
+    state_writer_.wait(p);  // a slot saved a moment ago: its new file, not the one it replaces
     if (!read_file(p, buf) || buf.empty()) return false;
     Savestate st(buf.data(), (u32)buf.size(), false);
     if (st.Error || !nds_->DoSavestate(&st)) {

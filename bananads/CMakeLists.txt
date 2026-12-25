@@ -234,6 +234,7 @@ add_executable(bananads
     src/main.cpp
     src/config.cpp
     src/emu.cpp
+    src/filewriter.cpp
     src/prof.cpp
     src/platform.cpp
     src/mic.cpp
@@ -294,13 +295,13 @@ endif()
 
 # Host tests: no ROM needed (tests/tests.cpp).
 enable_testing()
-add_executable(bananads-tests tests/tests.cpp src/config.cpp src/emu.cpp src/prof.cpp src/platform.cpp src/mic.cpp src/wifi.cpp)
+add_executable(bananads-tests tests/tests.cpp src/config.cpp src/emu.cpp src/filewriter.cpp src/prof.cpp src/platform.cpp src/mic.cpp src/wifi.cpp)
 target_include_directories(bananads-tests PRIVATE src)
 target_link_libraries(bananads-tests PRIVATE core bananads-net pthread ${CMAKE_DL_LIBS})
 add_test(NAME host COMMAND bananads-tests)
 
 # The CPU governor against a simulated game on a made-up cpufreq folder (tests/cpugov_test.cpp, ~90 s).
-add_executable(bananads-cpugov-test tests/cpugov_test.cpp src/cpugov.cpp src/config.cpp src/emu.cpp src/prof.cpp src/platform.cpp src/mic.cpp src/wifi.cpp)
+add_executable(bananads-cpugov-test tests/cpugov_test.cpp src/cpugov.cpp src/config.cpp src/emu.cpp src/filewriter.cpp src/prof.cpp src/platform.cpp src/mic.cpp src/wifi.cpp)
 target_include_directories(bananads-cpugov-test PRIVATE src)
 target_link_libraries(bananads-cpugov-test PRIVATE core bananads-net pthread ${CMAKE_DL_LIBS})
 add_test(NAME cpugov COMMAND bananads-cpugov-test ${CMAKE_CURRENT_BINARY_DIR}/cpugov-test HeartGold.nds)
@@ -341,7 +342,7 @@ target_include_directories(bananads-jit-encodings PRIVATE jit)
 add_test(NAME jit-encodings COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/jit_encodings.sh $<TARGET_FILE:bananads-jit-encodings>)
 
 # The differential harness for CPU back-ends (tools/difftest.cpp, docs/JIT.md).
-add_executable(bananads-difftest tools/difftest.cpp src/config.cpp src/emu.cpp src/prof.cpp src/platform.cpp src/mic.cpp src/wifi.cpp)
+add_executable(bananads-difftest tools/difftest.cpp src/config.cpp src/emu.cpp src/filewriter.cpp src/prof.cpp src/platform.cpp src/mic.cpp src/wifi.cpp)
 target_include_directories(bananads-difftest PRIVATE src)
 target_link_libraries(bananads-difftest PRIVATE core bananads-net pthread ${CMAKE_DL_LIBS})
 if(BANANADS_2D)

@@ -15,6 +15,7 @@
 #include "Args.h"
 #include "NDSCart/CartCommon.h"
 #include "config.h"
+#include "filewriter.h"
 #include "mic.h"
 #include "prof.h"
 
@@ -119,6 +120,10 @@ public:
 
     bool save_state(int slot);  // slot 0 = the quit/resume state
     bool load_state(int slot);
+    void wait_state(int slot);  // the slot's file and picture written, if a save of it is still being written
+    // the slot whose state file couldn't be written since the last call (save_state's true is only "handed over"),
+    // or -1; any thread, cheap enough for each frame
+    int take_state_error();
     void restart();  // the game from its start (the in-game menu's Restart game): a reset, booted straight into it
     std::string state_path(int slot) const;
 
@@ -197,6 +202,9 @@ private:
     std::vector<uint8_t> save_pending_;
     bool save_have_ = false, save_stop_ = false;
     void save_writer();
+    // the savestates' writer (save_state): their files written and fsynced off the emulator's thread
+    std::atomic<int> state_error_{-1};  // (declared before the writer, whose done sets it: outlives its thread)
+    FileWriter state_writer_;
     long slice_stats_ = 0;        // core.slice_stats: log the slice's statistics every this many frames
     long slice_frames_ = 0;
     std::unique_ptr<Profiler> prof_;  // prof.hz: the emulator's thread sampled (prof.cpp), off by default

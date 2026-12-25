@@ -1,13 +1,26 @@
-// Host tests for BananaDS's own parts (no ROM needed): settings, the Wi-Fi DNS bridge, the MAC, the mic gate.
+// Host tests for BananaDS's own parts (no ROM needed): settings, the Wi-Fi DNS bridge, the MAC, the mic gate, the
+// savestates' writer.
 // Built and run by CMake's `ctest` (or ./bananads-tests).
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <sys/stat.h>
+#include <thread>
+#include <condition_variable>
+#include <fstream>
+#include <mutex>
+#include <string>
+#include <unistd.h>
 #include <vector>
 
 #include "config.h"
 #include "ffspeed.h"
+#include "filewriter.h"
 #include "mic.h"
 #include "wifi.h"
 
@@ -229,12 +242,237 @@ static void test_ff_speed() {
     CHECK(ff_speed_of("fast") == 2);
 }
 
+static std::vector<uint8_t> file_bytes(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+}
+
+static std::vector<uint8_t> pattern(size_t n, uint32_t seed) {
+    std::vector<uint8_t> v(n);
+    for (size_t i = 0; i < n; i++) {
+        seed = seed * 1664525u + 1013904223u;
+        v[i] = (uint8_t)(seed >> 24);
+    }
+    return v;
+}
+
+static int tmp_files(const std::string& dir) {  // the writer's ".tmp" files still in dir
+    int n = 0;
+    if (DIR* d = opendir(dir.c_str())) {
+        while (dirent* e = readdir(d)) {
+            const size_t l = strlen(e->d_name);
+            if (l > 4 && !strcmp(e->d_name + l - 4, ".tmp")) n++;
+        }
+        closedir(d);
+    }
+    return n;
+}
+
+// The savestates' writer (E8): a slot save hands its bytes over and the emulator goes on; the files land whole,
+// byte for byte and in order, a wait returns only once its file is complete, no .tmp stays, and quitting (the
+// writer's end) writes what is still queued
+static void test_file_writer() {
+    char tmpl[] = "/tmp/bananads-writer-XXXXXX";
+    const char* d = mkdtemp(tmpl);
+    CHECK(d != nullptr);
+    if (!d) return;
+    const std::string dir = d;
+    {
+        // N writes to N files: each byte-identical, done in the order handed over
+        std::mutex mu;
+        std::vector<int> order;
+        std::vector<std::vector<uint8_t>> want;
+        FileWriter w;
+        const int N = 8;
+        for (int i = 0; i < N; i++) {
+            want.push_back(pattern((size_t)(1 << 20) + i * 4099, 7 + i));
+            w.write(dir + "/s" + std::to_string(i), want.back(), [&, i](bool ok, double, int) {
+                std::lock_guard<std::mutex> l(mu);
+                order.push_back(ok ? i : -1);
+            });
+        }
+        w.flush();
+        CHECK((int)order.size() == N);
+        for (int i = 0; i < N && i < (int)order.size(); i++) CHECK(order[i] == i);
+        for (int i = 0; i < N; i++) CHECK(file_bytes(dir + "/s" + std::to_string(i)) == want[i]);
+        CHECK(tmp_files(dir) == 0);
+
+        // a state's size (20 MB, as a DS game's is): wait() returns with the whole file there, and its bytes let go
+        auto big = std::make_shared<std::vector<uint8_t>>(pattern(20 << 20, 99));
+        std::weak_ptr<std::vector<uint8_t>> gone = big;
+        const std::vector<uint8_t> copy = *big;
+        const void* data = big->data();
+        const size_t n = big->size();
+        w.write(dir + "/big.mst", data, n, std::move(big));
+        w.wait(dir + "/big.mst");
+        CHECK(file_bytes(dir + "/big.mst") == copy);
+        CHECK(tmp_files(dir) == 0);
+        w.flush();
+        CHECK(gone.expired());
+
+        // the same file saved again while it waits its turn: the newest bytes are what's on disk, written once
+        std::mutex gm;
+        std::condition_variable gcv;
+        bool open = false;
+        w.write(dir + "/gate", pattern(16, 1), [&](bool, double, int) {  // holds the writer until the gate opens
+            std::unique_lock<std::mutex> l(gm);
+            gcv.wait(l, [&] { return open; });
+        });
+        std::atomic<int> dones{0}, last{-1};
+        for (int k = 0; k < 3; k++)
+            w.write(dir + "/slot.mst", pattern(4096, 50 + k), [&, k](bool ok, double, int) {
+                dones++;
+                if (ok) last = k;
+            });
+        {
+            std::lock_guard<std::mutex> l(gm);
+            open = true;
+        }
+        gcv.notify_all();
+        w.wait(dir + "/slot.mst");
+        CHECK(file_bytes(dir + "/slot.mst") == pattern(4096, 52));
+        CHECK(dones == 1 && last == 2);
+
+        // a write that can't be done (no such folder) says so, and leaves nothing behind
+        std::atomic<int> failed{0}, ferr{0};
+        w.write(dir + "/missing/x.mst", pattern(64, 3), [&](bool ok, double, int err) {
+            failed = ok ? 2 : 1;
+            ferr = err;
+        });
+        w.flush();
+        CHECK(failed == 1);
+        CHECK(ferr == ENOENT);  // (the failing step's errno, passed out: not whatever fclose left)
+        CHECK(tmp_files(dir) == 0);
+
+        // at the quit: what is still queued is written before the writer is gone
+        for (int i = 0; i < 4; i++) w.write(dir + "/q" + std::to_string(i), pattern(256 << 10, 200 + i));
+    }
+    for (int i = 0; i < 4; i++) CHECK(file_bytes(dir + "/q" + std::to_string(i)) == pattern(256 << 10, 200 + i));
+    CHECK(tmp_files(dir) == 0);
+    if (DIR* dd = opendir(dir.c_str())) {
+        while (dirent* e = readdir(dd))
+            if (e->d_name[0] != '.') unlink((dir + "/" + e->d_name).c_str());
+        closedir(dd);
+    }
+    rmdir(dir.c_str());
+}
+
+// A savestate and its picture (write_pair, as Emu::save_state hands them over): the picture only after its state is
+// on disk, never when the state's write failed (the failure reported with its errno), and wait(state) then
+// wait(picture) returns with both written
+static void test_state_pair() {
+    char tmpl[] = "/tmp/bananads-pair-XXXXXX";
+    const char* d = mkdtemp(tmpl);
+    CHECK(d != nullptr);
+    if (!d) return;
+    const std::string dir = d;
+    auto bytes = [](std::vector<uint8_t> v) { return std::make_shared<std::vector<uint8_t>>(std::move(v)); };
+    const std::string mst = dir + "/g.3.mst", pic = mst + ".pic";
+    {
+        FileWriter w;
+        std::mutex mu;
+        std::vector<std::string> order;  // the dones, in the order they ran
+        auto note = [&](const char* what) {
+            std::lock_guard<std::mutex> l(mu);
+            order.push_back(what);
+        };
+
+        // written: the state, then its picture. The state's done is slow (50 ms) so that a wait that returned once
+        // the state's file was there, before the picture was handed over, would find no picture
+        {
+            auto st = bytes(pattern(4 << 20, 11)), pc = bytes(pattern(256 * 384 * 4, 12));
+            const auto want_st = *st, want_pc = *pc;
+            w.write_pair(
+                mst, st->data(), st->size(), st, pic, pc->data(), pc->size(), pc,
+                [&](bool ok, double, int) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    note(ok ? "state" : "state failed");
+                },
+                [&](bool ok, double, int) { note(ok ? "picture" : "picture failed"); });
+            w.wait(mst);
+            w.wait(pic);
+            CHECK(file_bytes(mst) == want_st);
+            CHECK(file_bytes(pic) == want_pc);
+            w.flush();
+            CHECK((order == std::vector<std::string>{"state", "picture"}));
+        }
+
+        // saved twice while the writer is busy: the second state takes the first's place, and only its picture
+        // follows it (the first picture is never handed over, so it can't land after or instead of the second's)
+        {
+            order.clear();
+            std::mutex gm;
+            std::condition_variable gcv;
+            bool open = false;
+            w.write(dir + "/gate", pattern(16, 1), [&](bool, double, int) {
+                std::unique_lock<std::mutex> l(gm);
+                gcv.wait(l, [&] { return open; });
+            });
+            for (int k = 0; k < 2; k++) {
+                auto st = bytes(pattern(64 << 10, 20 + k)), pc = bytes(pattern(4096, 30 + k));
+                w.write_pair(mst, st->data(), st->size(), st, pic, pc->data(), pc->size(), pc,
+                             [&, k](bool ok, double, int) { note(ok ? (k ? "state 2" : "state 1") : "failed"); },
+                             [&, k](bool ok, double, int) { note(ok ? (k ? "picture 2" : "picture 1") : "failed"); });
+            }
+            {
+                std::lock_guard<std::mutex> l(gm);
+                open = true;
+            }
+            gcv.notify_all();
+            w.flush();
+            CHECK((order == std::vector<std::string>{"state 2", "picture 2"}));
+            CHECK(file_bytes(mst) == pattern(64 << 10, 21));
+            CHECK(file_bytes(pic) == pattern(4096, 31));
+        }
+
+        // a state that can't be written (its folder is a file: ENOTDIR, as a full or read-only card fails it): no
+        // picture is written, though the picture's own folder is fine, and the failure comes with its errno
+        {
+            order.clear();
+            const std::string file = dir + "/notadir";
+            if (FILE* f = fopen(file.c_str(), "wb")) fclose(f);
+            const std::string bad = file + "/g.4.mst", bad_pic = dir + "/g.4.mst.pic";
+            std::atomic<int> err{0};
+            auto st = bytes(pattern(4096, 40)), pc = bytes(pattern(4096, 41));
+            w.write_pair(bad, st->data(), st->size(), st, bad_pic, pc->data(), pc->size(), pc,
+                         [&](bool ok, double, int e) {
+                             err = e;
+                             note(ok ? "state" : "state failed");
+                         },
+                         [&](bool, double, int) { note("picture"); });
+            w.wait(bad);
+            w.wait(bad_pic);
+            w.flush();
+            CHECK((order == std::vector<std::string>{"state failed"}));
+            CHECK(err == ENOTDIR);
+            struct stat sb;
+            CHECK(stat(bad_pic.c_str(), &sb) != 0);
+            const std::string t = error_text(ENOTDIR);
+            CHECK(!t.empty() && t != "error " + std::to_string(ENOTDIR));
+            // and write_file_atomic itself: false, its errno out and left in errno
+            int e = 0;
+            errno = 0;
+            CHECK(!write_file_atomic(bad, "x", 1, &e));
+            CHECK(e == ENOTDIR && errno == ENOTDIR);
+        }
+    }
+    CHECK(tmp_files(dir) == 0);
+    if (DIR* dd = opendir(dir.c_str())) {
+        while (dirent* e = readdir(dd))
+            if (e->d_name[0] != '.') unlink((dir + "/" + e->d_name).c_str());
+        closedir(dd);
+    }
+    rmdir(dir.c_str());
+}
+
 int main() {
     test_config();
     test_wifi_names();
     test_dns_frames();
     test_mic();
     test_ff_speed();
+    test_file_writer();
+    test_state_pair();
     if (fails) {
         fprintf(stderr, "%d check(s) failed\n", fails);
         return 1;
