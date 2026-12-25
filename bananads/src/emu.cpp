@@ -233,7 +233,7 @@ bool cia_parse(const uint8_t* d, size_t n, CiaContent& c) {
     c.encrypted = (rec[7] & 1) != 0;
     c.tmd = t;
     c.tmd_len = tmd;
-    return c.len >= 0x200 && c.off + c.len <= n && be32(rec + 8) == 0;
+    return c.len >= 0x200 && c.len <= n - c.off && be32(rec + 8) == 0;  // (o_con <= n above: no wrap)
 }
 
 // a file in `dir` whose name is one of `names`, in any case ("DSI_bios9.bin" is "dsi_bios9.bin"), or "" when none
