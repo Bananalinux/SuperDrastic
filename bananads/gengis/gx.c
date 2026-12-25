@@ -287,6 +287,54 @@ static void gx_polygon(gx_t *H, const gx_poly *p, unsigned bin_top, unsigned bin
     if (trim & 1 && line0 == 0) { sp += 4; line0 = 1; nl--; }
     if (trim & 2 && line0 + (unsigned)nl == GX_CL) nl--;
     if (nl <= 0) return;
+    if ((flags & (GXF_TEXTURED | GXF_AFFINE)) == (GXF_TEXTURED | GXF_AFFINE)) {
+        /* Nudge the texcoords up where the span machinery's truncations dropped samples just below a
+         * texel boundary. Horizontally that is one unit (1/16 texel) where the texcoord rises by more
+         * than 64 texels across the span (dst > 0x400): the accumulated st truncation then exceeds the
+         * kernels' own rounding. Vertically the walker's per-line t interpolation truncates the same
+         * way, dropping whole lines whose t sits on a boundary into the previous texel row (on
+         * Strange Journey's backdrop, 28 scanlines per frame were exact copies of the row above):
+         * one unit on every line where the span's vertical rate is nonzero lifts those back.
+         * Gated on affine spans: perspective spans' errors are dominated by the kernels' reciprocal
+         * approximation, which neither nudge addresses. (Measurements in the commit message.) */
+        int dtline = 0;
+        if (nl > 1) {
+            const int t0 = (int16_t)(*(const uint32_t *)(sp + 4 * GX_SPS) >> 16);
+            const int t1 = (int16_t)(*(const uint32_t *)(sp + 4 * GX_SPS + 4 * (nl - 1)) >> 16);
+            dtline = (t1 - t0) / (nl - 1);
+        }
+        for (int l = 0; l < nl; l++) {
+            uint16_t *st = (uint16_t *)(sp + 4 * GX_SPS + 4 * l);
+            int16_t *dst = (int16_t *)(sp + 5 * GX_SPS + 4 * l);
+            /* Mirrored spans (dst < 0) whose right-edge texcoord sits exactly on a texel boundary: the samples
+             * just inside the right edge fall in the texel at the edge, which 1x sampling (integer positions,
+             * the vertical right edge's pixel excluded) never reaches -- in a texture sheet that is the
+             * neighbouring sprite's bleed column, drawn at 2x-4x as a straight line along the quad's right edge
+             * (7th Dragon's character-creation backdrop: pale and orange lines at DS x=195 and x=199, texels
+             * 159 and 127 of its 256x256 sheet, next to transparent 160 and 128). Pull the texcoord total back
+             * just enough that the last sample stays in the texel 1x sampled at the last pixel:
+             * dst' <= (|dst| - 16) * cnt / (cnt - 1), i.e. delta = ceil((16 cnt - |dst|) / (cnt - 1)) (16 and dst
+             * in 1/16-texel units, cnt the span's pixel count), plus 2 units for the kernels' truncations. Only
+             * above 1x: at 1x the pull-back could take a magnified span's edge texel from its last pixel, and
+             * the bleed only shows where hires sampling reaches it. (Even magnified spans need it at 2x+: the
+             * Option menu's DS0-8 strip tile, step 0.875 texel/px, drew its edge texel as a line at DS x=7
+             * where the next quad's truncated edge left a half-pixel gap.) */
+            const unsigned cnt = *(const uint16_t *)(sp + 9 * GX_SPS + 4 * l);
+            if (cnt > 1 && GX_SCALE > 1) {
+                if (dst[0] < -16 && (int)st[0] + dst[0] >= 0 && ((int)st[0] + dst[0]) % 16 == 0) {
+                    const int d = (16 * (int)cnt + dst[0] + (int)cnt - 2) / ((int)cnt - 1) + 2;
+                    if (d > 0 && -dst[0] > d) dst[0] = (int16_t)(dst[0] + d);
+                }
+                if (dst[1] < -16 && (int)st[1] + dst[1] >= 0 && ((int)st[1] + dst[1]) % 16 == 0) {
+                    const int d = (16 * (int)cnt + dst[1] + (int)cnt - 2) / ((int)cnt - 1) + 2;
+                    if (d > 0 && -dst[1] > d) dst[1] = (int16_t)(dst[1] + d);
+                }
+            }
+            st[0] += dst[0] > 0x400;
+            st[1] += dst[1] > 0x400;
+            if (dtline) st[1] += 1;
+        }
+    }
     uint8_t *rec = (uint8_t *)p->rec;
     if (gx_stats) {             /* render.gengis_stats: the span pixels rasterized (the counts: array 9's low halves) */
         const uint16_t *cnt = (const uint16_t *)(sp + 9 * GX_SPS);
