@@ -6,6 +6,7 @@
 #include <cstring>
 #include <vector>
 
+#include "cia.h"
 #include "config.h"
 #include "ffspeed.h"
 #include "mic.h"
@@ -229,12 +230,59 @@ static void test_ff_speed() {
     CHECK(ff_speed_of("fast") == 2);
 }
 
+// cia_parse on a made-up .cia and on crafted ones: a 64-bit content size near 2^64 wrapped the bounds check and the
+// TMD was read past the end of the file (ASan: SEGV in be32)
+static void put32le(uint8_t* p, uint32_t v) { p[0] = v; p[1] = v >> 8; p[2] = v >> 16; p[3] = v >> 24; }
+static void put32be(uint8_t* p, uint32_t v) { p[0] = v >> 24; p[1] = v >> 16; p[2] = v >> 8; p[3] = v; }
+static std::vector<uint8_t> make_cia(uint64_t content_field, uint32_t content_len) {
+    const uint32_t tmd = 4 + 0x13C + 0xC4 + 64 * 0x24 + 0x30;  // RSA-2048 signature, header, info and one chunk record
+    const size_t o_tmd = 0x2040, o_con = (o_tmd + tmd + 63) & ~(size_t)63;
+    std::vector<uint8_t> d(o_con + content_len);
+    put32le(&d[0], 0x2020);
+    put32le(&d[16], tmd);
+    put32le(&d[24], (uint32_t)content_field);
+    put32le(&d[28], (uint32_t)(content_field >> 32));
+    uint8_t* t = &d[o_tmd];
+    put32be(t, 0x10004);
+    uint8_t* h = t + 4 + 0x13C;
+    h[0x9F] = 1;  // one content
+    uint8_t* rec = h + 0xC4 + 64 * 0x24;
+    put32be(rec + 12, content_len);
+    return d;
+}
+static void test_cia() {
+    CiaContent c;
+    std::vector<uint8_t> ok = make_cia(0x400, 0x400);
+    CHECK(cia_parse(ok.data(), ok.size(), c));
+    CHECK(c.len == 0x400 && c.off + c.len == ok.size() && !c.encrypted);
+    // the content size near 2^64: o_con + content wrapped below the file's size
+    std::vector<uint8_t> wrap = make_cia(~(uint64_t)0 - 0x1000, 0x400);
+    CHECK(!cia_parse(wrap.data(), wrap.size(), c));
+    // the same with the TMD's offset pushed past the end by a large certificate chain
+    std::vector<uint8_t> far = make_cia(0, 0x400);
+    put32le(&far[8], 0x7FFFFFC0);
+    const uint64_t far_tmd = ((uint64_t)0x2020 + 0x7FFFFFC0 + 63) & ~(uint64_t)63, far_con = (far_tmd + (4 + 0x13C + 0xC4 + 64 * 0x24 +
+        0x30) + 63) & ~(uint64_t)63, far_content = (uint64_t)0 - far_con + 0x100;  // o_con + content == 0x100
+    put32le(&far[24], (uint32_t)far_content);
+    put32le(&far[28], (uint32_t)(far_content >> 32));
+    CHECK(!cia_parse(far.data(), far.size(), c));
+    // a content longer than the file
+    std::vector<uint8_t> big = make_cia(0x400, 0x400);
+    put32be(&big[0x2040 + 4 + 0x13C + 0xC4 + 64 * 0x24 + 12], 0x10000);
+    CHECK(!cia_parse(big.data(), big.size(), c));
+    // a TMD too short for its records
+    std::vector<uint8_t> shorttmd = make_cia(0x400, 0x400);
+    put32le(&shorttmd[16], 0x300);
+    CHECK(!cia_parse(shorttmd.data(), shorttmd.size(), c));
+}
+
 int main() {
     test_config();
     test_wifi_names();
     test_dns_frames();
     test_mic();
     test_ff_speed();
+    test_cia();
     if (fails) {
         fprintf(stderr, "%d check(s) failed\n", fails);
         return 1;

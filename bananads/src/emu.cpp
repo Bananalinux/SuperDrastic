@@ -1,4 +1,5 @@
 #include "emu.h"
+#include "cia.h"
 #ifdef BANANADS_GENGIS
 #include "gengis_renderer.h"
 #endif
@@ -198,14 +199,7 @@ void Emu::set_clock() {
 }
 
 // ---- DSi games (DSiWare, DSi-only cartridges) ----
-// A .cia is how the 3DS's eShop shipped DSiWare: certificates, a ticket, the title's metadata (TMD) and the content,
-// the DSi ROM itself. A content the TMD marks encrypted (type bit 0) needs the 3DS's common key to read: not here.
-struct CiaContent {
-    size_t off = 0, len = 0;
-    bool encrypted = false;
-    const uint8_t* tmd = nullptr;  // the TMD's signed part (signature type, signature, header, records)
-    size_t tmd_len = 0;
-};
+// (.cia files: cia.h)
 static uint32_t be32(const uint8_t* p) { return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
 static uint32_t le32(const uint8_t* p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
 static size_t sig_len(uint32_t type) {  // a signed block's signature and padding after its 4-byte type
@@ -216,20 +210,24 @@ static size_t sig_len(uint32_t type) {  // a signed block's signature and paddin
     default: return 0;
     }
 }
-static bool cia_parse(const uint8_t* d, size_t n, CiaContent& c) {
+bool cia_parse(const uint8_t* d, size_t n, CiaContent& c) {
     if (n < 0x2040 || le32(d) != 0x2020 || (d[4] | d[5]) != 0) return false;
     auto al = [](uint64_t x) { return (x + 63) & ~(uint64_t)63; };
     const uint64_t certs = le32(d + 8), tik = le32(d + 12), tmd = le32(d + 16), content = (uint64_t)le32(d + 24) |
         (uint64_t)le32(d + 28) << 32;
     const uint64_t o_tik = al(0x2020 + certs), o_tmd = al(o_tik + tik), o_con = al(o_tmd + tmd);
-    if (o_con + content > n || tmd < 0x200) return false;
+    // content is a 64-bit size from the file: o_con + content wrapped for a size near 2^64, passed the check and the
+    // TMD was then read at an offset past the end of the ROM (a crafted .cia crashed the loader). o_tmd + tmd <= o_con,
+    // so o_con <= n keeps the whole TMD inside the file.
+    if (o_con > n || content > n - o_con || tmd < 0x200) return false;
     const uint8_t* t = d + o_tmd;
     const size_t sl = sig_len(be32(t));
     if (!sl || 4 + sl + 0xC4 > tmd) return false;
     const uint8_t* h = t + 4 + sl;  // the TMD's header
     const unsigned count = (unsigned)h[0x9E] << 8 | h[0x9F];
-    const uint8_t* rec = h + 0xC4 + 64 * 0x24;  // (3DS TMD: 64 content info records, then the chunk records)
-    if (!count || rec + 0x30 > t + tmd) return false;
+    // (3DS TMD: 64 content info records, then the chunk records; compared as offsets, not as pointers past the end)
+    if (!count || 4 + sl + 0xC4 + 64 * 0x24 + 0x30 > tmd) return false;
+    const uint8_t* rec = h + 0xC4 + 64 * 0x24;
     c.off = o_con;
     c.len = (size_t)be32(rec + 12);  // (size is 64-bit; a DSi ROM is far below 4 GB)
     c.encrypted = (rec[7] & 1) != 0;
