@@ -262,8 +262,8 @@ static setup_fn orig_setup;
 static void hook_setup(uint8_t *ctx, uint8_t *spans, uint8_t *poly, uint8_t *buf, unsigned line0, unsigned nlines,
                        unsigned flags, uint8_t *v0) {
     if (!in_ours) { orig_setup(ctx, spans, poly, buf, line0, nlines, flags, v0); return; }
-    if (in_defer) { defer_poly(&layout_2x, ctx, spans, poly, buf, line0, nlines, flags, v0); return; }
-    if (!pdiff) { (pipe_sel ? f_setup_4x : b0_setup_4x)(ctx, spans, poly, buf, line0, nlines, flags, v0); return; }
+    if (in_defer) { centre_texcoords(spans, layout_2x.sps, nlines, flags); defer_poly(&layout_2x, ctx, spans, poly, buf, line0, nlines, flags, v0); return; }
+    if (!pdiff) { centre_texcoords(spans, layout_2x.sps, nlines, flags); (pipe_sel ? f_setup_4x : b0_setup_4x)(ctx, spans, poly, buf, line0, nlines, flags, v0); return; }
     /* RAST_PDIFF: per polygon, run DraStic's and ours on the same buffers; report the first differences */
     static __thread uint8_t *save, *ref;
     if (!save) { save = malloc(0x24020); ref = malloc(0x24020); }
@@ -274,6 +274,7 @@ static void hook_setup(uint8_t *ctx, uint8_t *spans, uint8_t *poly, uint8_t *buf
     memcpy(ref, ctx, 0x24020);
     memcpy(ctx, save, 0x24020);
     memcpy(spans, spans_copy, sizeof spans_copy);
+    centre_texcoords(spans, layout_2x.sps, nlines, flags);    /* after the restore: the reference above reads the spans as DraStic left them */
     (pipe_sel ? f_setup_4x : b0_setup_4x)(ctx, spans, poly, buf, line0, nlines, flags, v0);
     if (flags & 1) {
         /* DraStic stores, as the last pixel's translucent id of a batch-ending line with 5 mod 8 pixels, a value

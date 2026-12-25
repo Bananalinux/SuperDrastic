@@ -287,6 +287,56 @@ static unsigned tex_min_alpha(const poly_t *P, unsigned cap) {
 
 #undef PP
 #define PP (&P)
+/* Nudge affine textured spans' texcoords up where the span machinery's truncations dropped samples
+ * just below a texel boundary: +1 unit (1/16 texel) horizontally where the texcoord rises by more
+ * than 64 texels across the span (dst > 0x400), and +1 unit vertically on every line where the span
+ * moves vertically at all (the walker's per-line t truncation drops whole boundary lines into the
+ * previous texel row). Applied to the span block before any kernel or deferred pass reads it. The
+ * pipeline's truncations (the walker's edge interpolation, the st parameter, (s << 15) >> 16 >> 3 in
+ * the kernels) all lower the texcoord value, whatever the step's direction: on the 1:1-mapped spans
+ * whose samples sit just below texel boundaries the lost epsilon drops them into the previous texel
+ * (at 2x-3x: glyph stroke widths jitter, characters a pixel high or low). Gated on affine spans:
+ * perspective spans' errors are dominated by the kernels' reciprocal approximation. A
+ * half-output-pixel offset (an earlier version of this change, in BananaDS's gx.c) took the wrong
+ * texel on minified and mirrored spans instead. DraStic's native interpolation has no such step. */
+void centre_texcoords(uint8_t *spans, unsigned sps, unsigned nlines, unsigned flags) {
+    if ((flags & 0x22) != 0x22) return;   /* textured (2), no perspective (0x20) */
+    int dtline = 0;
+    if (nlines > 1) {
+        const int t0 = (int16_t)(*(const uint32_t *)(spans + 4 * sps) >> 16);
+        const int t1 = (int16_t)(*(const uint32_t *)(spans + 4 * sps + 4 * (nlines - 1)) >> 16);
+        dtline = (t1 - t0) / (nlines - 1);
+    }
+    for (unsigned l = 0; l < nlines; l++) {
+        uint16_t *st = (uint16_t *)(spans + 4 * sps + 4 * l);
+        int16_t *dst = (int16_t *)(spans + 5 * sps + 4 * l);
+        /* Mirrored spans (dst < 0) whose right-edge texcoord sits exactly on a texel boundary: the samples
+         * just inside the right edge fall in the texel at the edge, which 1x sampling (integer positions,
+         * the vertical right edge's pixel excluded) never reaches -- in a texture sheet that is the
+         * neighbouring sprite's bleed column, drawn at 2x-3x as a straight line along the quad's right edge
+         * (7th Dragon's character-creation backdrop: pale and orange lines at DS x=195/199, texels 159 and
+         * 127 of its 256x256 sheet, next to transparent 160 and 128). Pull the texcoord total back just
+         * enough that the last sample stays in the texel 1x sampled at the last pixel:
+         * dst' <= (|dst| - 16) * cnt / (cnt - 1), i.e. delta = ceil((16 cnt - |dst|) / (cnt - 1)) (16 and dst
+         * in 1/16-texel units, cnt the span's pixel count), plus 2 units for the kernels' truncations. At 1x
+         * the last sample is already in that texel, so the pull-back (~2 units) changes nothing there. */
+        const unsigned cnt = *(const uint16_t *)(spans + 9 * sps + 4 * l);
+        if (cnt > 1) {
+            if (dst[0] < -16 && (int)st[0] + dst[0] >= 0 && ((int)st[0] + dst[0]) % 16 == 0) {
+                const int d = (16 * (int)cnt + dst[0] + (int)cnt - 2) / ((int)cnt - 1) + 2;
+                if (d > 0 && -dst[0] > d) dst[0] = (int16_t)(dst[0] + d);
+            }
+            if (dst[1] < -16 && (int)st[1] + dst[1] >= 0 && ((int)st[1] + dst[1]) % 16 == 0) {
+                const int d = (16 * (int)cnt + dst[1] + (int)cnt - 2) / ((int)cnt - 1) + 2;
+                if (d > 0 && -dst[1] > d) dst[1] = (int16_t)(dst[1] + d);
+            }
+        }
+        st[0] += dst[0] > 0x400;
+        st[1] += dst[1] > 0x400;
+        if (dtline) st[1] += 1;
+    }
+}
+
 const layout_t layout_2x = { 0xb0, 0x800, CTX_ATTR, CTX_IDBUF, 0x200, 0x400, 512, 32, 0, CTX_SYS };
 
 void f_setup_4x(uint8_t *ctx, uint8_t *spans, uint8_t *poly, uint8_t *buf, unsigned line0, unsigned nlines,
