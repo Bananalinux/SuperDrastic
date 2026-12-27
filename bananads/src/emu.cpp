@@ -543,20 +543,22 @@ static bool sync_nand(Platform::FileHandle* f, const std::string& path) {
 // must stay.
 static bool keep_title_saves(DSi_NAND::NANDMount& m, const std::string& dir, const std::string& nand, u32 cat, u32 id,
                              time_t nand_time) {
-    u32 version = 0xFFFFFFFF;
-    NDSHeader h{};
-    m.GetTitleInfo(cat, id, version, &h, nullptr);
-    if (version == 0xFFFFFFFF) return false;
-    const struct { int type; const char* ext; uint32_t size; } saves[] = {
-        {DSi_NAND::TitleData_PublicSav, ".public.sav", h.DSiPublicSavSize},
-        {DSi_NAND::TitleData_PrivateSav, ".private.sav", h.DSiPrivateSavSize}};
-    for (const auto& sv : saves) {
-        if (sv.size == 0) continue;
-        if (read_save_mark(save_mark_path(nand, cat, id, sv.ext)).pending) continue;  // (not the title's save yet)
-        const std::string p = removed_save_path(dir, id, sv.ext);
+    if (!m) return false;
+    for (const char* ext : {".public.sav", ".private.sav"}) {
+        // (by the files themselves: a title cut short may have no header to read their lengths from)
+        char path[128];
+        snprintf(path, sizeof path, "0:/title/%08x/%08x/data/%s", cat, id, ext + 1);
+        FF_FILINFO info{};
+        const FRESULT r = f_stat(path, &info);
+        if (r == FR_NO_FILE || r == FR_NO_PATH || (r == FR_OK && info.fsize == 0)) continue;
+        if (r != FR_OK) return false;
+        if (read_save_mark(save_mark_path(nand, cat, id, ext)).pending) continue;  // (not the title's save yet)
+        const std::vector<uint8_t> b = read_nand_save(cat, id, ext, (uint32_t)info.fsize);
+        if (b.empty()) return false;
+        const std::string p = removed_save_path(dir, id, ext);
         mkdirs(p.substr(0, p.find_last_of('/')));
-        if (!dsi_save_export_atomic(p, sv.size, [&](const std::string& tmp) {
-                return m.ExportTitleData(cat, id, sv.type, absolute_path(tmp).c_str());
+        if (!dsi_save_export_atomic(p, (uint32_t)b.size(), [&](const std::string& tmp) {
+                return write_file_atomic(tmp, b.data(), b.size());
             }))
             return false;
         const timespec times[2] = {{nand_time, 0}, {nand_time, 0}};
@@ -656,7 +658,12 @@ static bool make_nand(const std::string& path, const u8* es_keyY, const Config& 
             }
         }
     }
-    if (ok) ok = rename((path + ".tmp").c_str(), path.c_str()) == 0;
+    if (ok) {  // (on the disk before it has its name: half a NAND would never mount again)
+        const int fd = open((path + ".tmp").c_str(), O_RDONLY | O_CLOEXEC);
+        ok = fd >= 0 && fsync(fd) == 0;
+        if (fd >= 0) close(fd);
+    }
+    if (ok) ok = rename((path + ".tmp").c_str(), path.c_str()) == 0 && sync_folder_of(path);
     else unlink((path + ".tmp").c_str());
     Log(ok ? LogLevel::Info : LogLevel::Error, "[dsi] BananaDS's own NAND (%ld MB) at %s: %s\n", mb, path.c_str(),
         ok ? "made" : "couldn't be made");
@@ -678,6 +685,7 @@ std::optional<DSi_NAND::NANDImage> Emu::setup_nand(const std::array<uint8_t, 0x1
         std::vector<uint8_t> b;
         if (!read_file(user, b) || !write_file_atomic(copy, b.data(), b.size())) {
             Log(LogLevel::Error, "[dsi] couldn't copy %s to %s\n", user.c_str(), copy.c_str());
+            notice("DSiWare saves aren't available", "dsi_nand.bin can't be copied (is the card full?)");
             return std::nullopt;
         }
         Log(LogLevel::Info, "[dsi] working copy of the NAND: %s\n", copy.c_str());
@@ -686,12 +694,19 @@ std::optional<DSi_NAND::NANDImage> Emu::setup_nand(const std::array<uint8_t, 0x1
             Log(LogLevel::Info, "[dsi] no DSi NAND (%s) and dsi.own_nand=off: DSiWare saves won't be kept\n", user.c_str());
             return std::nullopt;
         }
-        if (!make_nand(copy, &arm7i[0x8308], cfg_)) return std::nullopt;
+        if (!make_nand(copy, &arm7i[0x8308], cfg_)) {
+            notice("DSiWare saves aren't available", "their NAND can't be made (is the card full?)");
+            return std::nullopt;
+        }
     }
     if (!have_user && !write_second_footer(copy))
         Log(LogLevel::Warn, "[dsi] %s: the footer's second copy couldn't be written\n", copy.c_str());
     Platform::FileHandle* f = Platform::OpenFile(copy, Platform::FileMode::ReadWriteExisting);
-    if (!f) return std::nullopt;
+    if (!f) {
+        Log(LogLevel::Error, "[dsi] couldn't open %s\n", copy.c_str());
+        notice("DSiWare saves aren't available", "the NAND can't be opened for writing");
+        return std::nullopt;
+    }
     DSi_NAND::NANDImage img(f, &arm7i[0x8308]);
     if (!img) {
         Log(LogLevel::Error, "[dsi] %s isn't a DSi NAND melonDS can read (no nocash footer)\n", copy.c_str());
@@ -705,7 +720,8 @@ std::optional<DSi_NAND::NANDImage> Emu::setup_nand(const std::array<uint8_t, 0x1
         if (cat == 0x00030004 || cat == 0x00030005 || cat == 0x00030015 || cat == 0x00030017) {  // a NAND title
             DSi_NAND::NANDMount m(img);
             if (!m) {
-                Log(LogLevel::Error, "[dsi] the NAND's file system doesn't mount\n");
+                Log(LogLevel::Error, "[dsi] the file system in %s doesn't mount\n", copy.c_str());
+                notice("DSiWare saves aren't available", (copy.substr(copy.find_last_of('/') + 1) + " is damaged").c_str());
                 return std::nullopt;
             }
             // The game's saves can't be made sure of: it runs without the NAND, so that nothing of them is replaced
@@ -717,7 +733,9 @@ std::optional<DSi_NAND::NANDImage> Emu::setup_nand(const std::array<uint8_t, 0x1
             };
             const size_t len = (size_t)le32(rom + 0x210) ? std::min((size_t)le32(rom + 0x210), (size_t)dsi_cart_->GetROMLength())
                                                         : (size_t)dsi_cart_->GetROMLength();
-            const char* const exts[] = {".public.sav", ".private.sav"};
+            std::vector<const char*> exts;  // the saves the title has
+            if (le32(rom + 0x238)) exts.push_back(".public.sav");
+            if (le32(rom + 0x23C)) exts.push_back(".private.sav");
             bool exists = m.TitleExists(cat, id);
             if (exists) {
                 // An install a power cut or a full NAND (0.6.0) cut short is done again. In the user's NAND only one
@@ -728,8 +746,7 @@ std::optional<DSi_NAND::NANDImage> Emu::setup_nand(const std::array<uint8_t, 0x1
                 NDSHeader h{};
                 m.GetTitleInfo(cat, id, version, &h, nullptr);
                 const bool whole = version != 0xFFFFFFFF && title_app_complete(cat, id, version, len);
-                if (!whole && (pending || !have_user) &&
-                    (pending || keep_title_saves(m, dir, copy, cat, id, nand_time))) {
+                if (!whole && (pending || !have_user) && keep_title_saves(m, dir, copy, cat, id, nand_time)) {
                     Log(LogLevel::Warn, "[dsi] title %08x/%08x isn't whole in the NAND: installing it again\n", cat, id);
                     m.DeleteTitle(cat, id);
                     exists = false;
@@ -771,6 +788,7 @@ std::optional<DSi_NAND::NANDImage> Emu::setup_nand(const std::array<uint8_t, 0x1
                 }
                 Log(installed ? LogLevel::Info : LogLevel::Error, "[dsi] title %08x/%08x into the NAND: %s\n", cat, id,
                     installed ? "installed" : "failed");
+                if (!installed && !exts.empty()) return give_up("the title couldn't be installed into the NAND");
             }
             dsi_title_cat_ = cat;
             dsi_title_id_ = id;
@@ -811,13 +829,16 @@ std::optional<DSi_NAND::NANDImage> Emu::setup_nand(const std::array<uint8_t, 0x1
                 const std::vector<uint8_t> in_nand = read_nand_save(cat, id, sv.ext, sv.size);
                 const std::string kept = removed_save_path(dir, id, sv.ext);
                 if (!blank) ours = in_nand;
-                else if (dsi_save_file_ok(kept, sv.size) && (!read_file(kept, ours) || ours.size() != sv.size))
-                    return give_up("a save from when the title was removed can't be read");
+                else if (dsi_save_file_ok(kept, sv.size)) {
+                    if (!read_file(kept, ours) || ours.size() != sv.size)
+                        return give_up("a save from when the title was removed can't be read");
+                } else if (!installed && !was.pending)
+                    ours = in_nand;  // (a title the user's NAND came with)
 
                 bool take_theirs = false;
                 if (!theirs.empty()) {
                     if (ours.empty()) take_theirs = true;
-                    else if (known) take_theirs = save_hash(theirs) != was.hash;
+                    else if (known && !(fresh && ours == in_nand)) take_theirs = save_hash(theirs) != was.hash;
                     else take_theirs = blank ? mtime_of(p) >= mtime_of(kept) : mtime_of(p) > nand_time;
                 }
                 // the one not taken is kept beside the game, unless it is known to be what the other one came from
@@ -901,7 +922,8 @@ void Emu::export_dsi_saves() {
                 kept_as.compare(p.size(), 9, ".rejected") == 0)
                 Log(LogLevel::Warn, "[dsi] %s was not this title's save: kept as %s\n", p.c_str(), kept_as.c_str());
             // older than this one now; before the mark, which would make it the newer again
-            unlink(removed_save_path(dir, dsi_title_id_, sv.ext).c_str());
+            const std::string kept = removed_save_path(dir, dsi_title_id_, sv.ext);
+            if (dsi_save_file_ok(kept, sv.size)) unlink(kept.c_str());  // (another length: another version's)
             std::vector<uint8_t> b;
             SaveMark k;
             if (synced && read_file(p, b)) {

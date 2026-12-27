@@ -21,13 +21,13 @@ W = tempfile.mkdtemp(prefix="bananads-dsiware-")
 fails = 0
 
 
-def rom(name, title, size=SIZE):
+def rom(name, title, private=SIZE, extra=0, mb=9):
     r = bytearray(open(ROM, "rb").read())
-    r += b"\xA5" * (9 * 1024 * 1024 - len(r))
+    r += b"\xA5" * (mb * 1024 * 1024 + extra - len(r))
     r[0x12] = 3
     struct.pack_into("<I", r, 0x210, len(r))
     struct.pack_into("<II", r, 0x230, title, 0x00030004)
-    struct.pack_into("<II", r, 0x238, size, size)
+    struct.pack_into("<II", r, 0x238, SIZE, private)
     open(f"{W}/{name}.nds", "wb").write(r)
 
 
@@ -182,6 +182,24 @@ os.remove(f"{NAND}.saves")
 save("A", "Z", when=time.time() + 5)
 run("A")
 check("and the next start goes on from there", got("A"), "Z")
+
+# one kind of save only, and another dump (length) of the title: installed again, with what the last quit didn't export
+rom("A", A, private=0)
+rom("A3", A, private=0, extra=0x1000)
+clean()
+save("A", "Y")
+run("A")
+save("A", "X", when=OLD)
+os.remove(mark(A))  # (the NAND has Y, the file beside the game is older)
+run("A3")
+check("another dump of a title without a private save keeps its save", got("A3"), "Y")
+
+# a title that can't fit
+rom("C", 0x4B434343, mb=20)
+clean()
+save("C", "X")
+log = run("C")
+check("no room for the title: said, and its save left alone", (got("C"), "runs without its saves" in log), ("X", True))
 
 shutil.rmtree(W) if not fails else print("left in", W)
 sys.exit(1 if fails else 0)
