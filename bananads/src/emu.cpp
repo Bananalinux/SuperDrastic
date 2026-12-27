@@ -433,6 +433,52 @@ static time_t mtime_of(const std::string& p) {
     return stat(p.c_str(), &st) == 0 ? st.st_mtime : 0;
 }
 
+// melonDS takes a relative path as relative to BANANADS_DATA, everything here to the current directory
+static std::string absolute_path(const std::string& p) {
+    char cwd[4096];
+    return p.empty() || p[0] == '/' || !getcwd(cwd, sizeof cwd) ? p : std::string(cwd) + "/" + p;
+}
+
+// melonDS doesn't report a write the full NAND cut short; ImportTitle writes the title's program last, so that
+// file's length tells whether everything had room
+static bool title_app_complete(u32 cat, u32 id, u32 version, size_t len) {
+    char path[128];
+    snprintf(path, sizeof path, "0:/title/%08x/%08x/content/%08x.app", cat, id, version);
+    FF_FILINFO info{};
+    return f_stat(path, &info) == FR_OK && info.fsize == len;
+}
+
+// where the saves of a title removed from the NAND are kept (`dir`: BananaDS's dsi folder)
+static std::string removed_save_path(const std::string& dir, u32 id, const char* ext) {
+    char name[32];
+    snprintf(name, sizeof name, "/removed/%08x", id);
+    return dir + name + ext;
+}
+
+// Copies a title's saves out of the NAND before it is removed: the export at its last quit may have failed or never
+// run. They get the NAND's time, so a later external save still wins. False: not all copied, the title must stay.
+static bool keep_title_saves(DSi_NAND::NANDMount& m, const std::string& dir, u32 cat, u32 id, time_t nand_time) {
+    u32 version = 0xFFFFFFFF;
+    NDSHeader h{};
+    m.GetTitleInfo(cat, id, version, &h, nullptr);
+    if (version == 0xFFFFFFFF) return false;
+    const struct { int type; const char* ext; uint32_t size; } saves[] = {
+        {DSi_NAND::TitleData_PublicSav, ".public.sav", h.DSiPublicSavSize},
+        {DSi_NAND::TitleData_PrivateSav, ".private.sav", h.DSiPrivateSavSize}};
+    for (const auto& sv : saves) {
+        if (sv.size == 0) continue;
+        const std::string p = removed_save_path(dir, id, sv.ext);
+        mkdirs(p.substr(0, p.find_last_of('/')));
+        if (!dsi_save_export_atomic(p, sv.size, [&](const std::string& tmp) {
+                return m.ExportTitleData(cat, id, sv.type, absolute_path(tmp).c_str());
+            }))
+            return false;
+        const timespec times[2] = {{nand_time, 0}, {nand_time, 0}};
+        if (utimensat(AT_FDCWD, p.c_str(), times, 0) != 0) return false;
+    }
+    return true;
+}
+
 // The DSi's settings as its menu keeps them (shared1/TWLCFG0.dat; at 0x02000400 for a game a DSi starts): English
 // (or firmware.language), the nickname, the touch screen's calibration as melonDS writes it
 static DSi_NAND::DSiFirmwareSystemSettings dsi_settings(const Config& cfg) {
@@ -540,7 +586,8 @@ std::optional<DSi_NAND::NANDImage> Emu::setup_nand(const std::array<uint8_t, 0x1
     // the user's NAND: never run on it, on a working copy (made once); none: BananaDS's own (dsi.own_nand=off: none)
     const std::string copy = have_user ? cfg_.str("dsi.nand_copy", dir + "/nand.bin") : dir + "/nand-bananads.bin";
     mkdirs(copy.substr(0, copy.find_last_of('/')));
-    const bool fresh = mtime_of(copy) == 0;
+    const time_t nand_time = mtime_of(copy);  // (before anything below writes to it)
+    const bool fresh = nand_time == 0;
     if (fresh && have_user) {
         std::vector<uint8_t> b;
         if (!read_file(user, b) || !write_file_atomic(copy, b.data(), b.size())) {
@@ -581,15 +628,28 @@ std::optional<DSi_NAND::NANDImage> Emu::setup_nand(const std::array<uint8_t, 0x1
                 const size_t len = (size_t)le32(rom + 0x210) ? std::min((size_t)le32(rom + 0x210), (size_t)dsi_cart_->GetROMLength())
                                                             : (size_t)dsi_cart_->GetROMLength();
                 make_tmd(tmd, cia_tmd_, rom, len);
-                installed = m.ImportTitle(rom, len, tmd, false);
+                auto install = [&] {
+                    return m.ImportTitle(rom, len, tmd, false) &&
+                           title_app_complete(cat, id, tmd.Contents.GetVersion(), len);
+                };
+                installed = install();
                 if (!installed) {
-                    // no room: the other DSiWare titles are removed (their saves were exported at their last quit)
+                    // no room: the other DSiWare titles are removed, each once its saves are copied out
+                    m.DeleteTitle(cat, id);
                     std::vector<u32> others;
                     m.ListTitles(0x00030004, others);
-                    for (u32 other : others) m.DeleteTitle(0x00030004, other);
-                    m.DeleteTitle(cat, id);
-                    Log(LogLevel::Info, "[dsi] the NAND had no room: %zu DSiWare titles removed\n", others.size());
-                    installed = m.ImportTitle(rom, len, tmd, false);
+                    size_t removed = 0;
+                    for (u32 other : others) {
+                        if (!keep_title_saves(m, dir, 0x00030004, other, nand_time)) {
+                            Log(LogLevel::Warn, "[dsi] title %08x's saves couldn't be copied: it stays in the NAND\n",
+                                other);
+                            continue;
+                        }
+                        m.DeleteTitle(0x00030004, other);
+                        removed++;
+                    }
+                    Log(LogLevel::Info, "[dsi] the NAND had no room: %zu DSiWare titles removed\n", removed);
+                    installed = install();
                     if (!installed) m.DeleteTitle(cat, id);
                 }
                 Log(installed ? LogLevel::Info : LogLevel::Error, "[dsi] title %08x/%08x into the NAND: %s\n", cat, id,
@@ -611,9 +671,15 @@ std::optional<DSi_NAND::NANDImage> Emu::setup_nand(const std::array<uint8_t, 0x1
                 {DSi_NAND::TitleData_PrivateSav, ".private.sav", title_header.DSiPrivateSavSize, "private"}};
             for (auto& sv : saves) {
                 if (sv.size == 0) continue;  // this title has no save of that kind
-                const std::string p = base + sv.ext;
+                std::string p = base + sv.ext;
                 // (installed: the title was just put into a NAND it wasn't in, so the NAND's save is a blank one)
-                if (!(fresh || installed || mtime_of(p) > mtime_of(copy))) continue;
+                if (!(fresh || installed || mtime_of(p) > nand_time)) continue;
+                if (installed) {  // its save from when it was removed, unless the external one is as new
+                    const std::string kept = removed_save_path(dir, id, sv.ext);
+                    if (dsi_save_file_ok(kept, sv.size) &&
+                        (!dsi_save_file_ok(p, sv.size) || mtime_of(kept) > mtime_of(p)))
+                        p = kept;
+                }
                 struct stat pst{};
                 if (stat(p.c_str(), &pst) != 0) continue;
                 uint64_t actual = 0;
@@ -624,7 +690,7 @@ std::optional<DSi_NAND::NANDImage> Emu::setup_nand(const std::array<uint8_t, 0x1
                         p.c_str(), (unsigned long long)actual, sv.name, sv.size);
                     continue;
                 }
-                if (m.ImportTitleData(cat, id, sv.type, p.c_str()))
+                if (m.ImportTitleData(cat, id, sv.type, absolute_path(p).c_str()))
                     Log(LogLevel::Info, "[dsi] save %s into the NAND\n", p.c_str());
             }
         }
@@ -660,7 +726,7 @@ void Emu::export_dsi_saves() {
         const bool ok = dsi_save_export_atomic(
             p, sv.size,
             [&](const std::string& tmp) {
-                return m.ExportTitleData(dsi_title_cat_, dsi_title_id_, sv.type, tmp.c_str());
+                return m.ExportTitleData(dsi_title_cat_, dsi_title_id_, sv.type, absolute_path(tmp).c_str());
             },
             &kept_as);
         if (!ok)
