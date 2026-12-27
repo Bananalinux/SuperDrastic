@@ -459,6 +459,28 @@ static DSi_NAND::DSiFirmwareSystemSettings dsi_settings(const Config& cfg) {
     return t;
 }
 
+// the nocash footer of BananaDS's own NAND (make_nand)
+static std::array<u8, 0x40> own_nand_footer() {
+    std::array<u8, 0x40> foot{};
+    memcpy(foot.data(), "DSi eMMC CID/CPU", 16);
+    static const u8 cid[16] = {0x42, 0x41, 0x4E, 0x41, 0x4E, 0x41, 0x44, 0x53, 0x01, 0x00, 0x00, 0x00, 0x15, 0x01, 0x00, 0x00};
+    memcpy(&foot[16], cid, 16);
+    const uint64_t console_id = 0x08A15E0042414E41ull;  // (an invented one, in a DSi's range)
+    memcpy(&foot[32], &console_id, 8);
+    return foot;
+}
+
+// The footer's second place (GBATEK; melonDS looks there too), below the partition. The file system is made as long
+// as the whole file but starts 0x10EE00 bytes into it, so a NAND that fills up grows over the footer at its end.
+// Written at every start: it also makes a NAND readable again whose footer is gone.
+static bool write_second_footer(const std::string& path) {
+    const int fd = open(path.c_str(), O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    const auto foot = own_nand_footer();
+    const bool ok = pwrite(fd, foot.data(), foot.size(), 0xFF800) == (ssize_t)foot.size();
+    return close(fd) == 0 && ok;
+}
+
 // BananaDS's own NAND, for DSiWare saves when the user has no dsi_nand.bin: a blank one made here (no file from a
 // DSi in it): melonDS's NAND crypto with an invented console id and eMMC CID (the FAT's key comes from those, not from
 // a BIOS), an MBR and one FAT16 partition (fatfs' f_mkfs, through melonDS's NAND layer), the folders a DSi has, and
@@ -469,13 +491,8 @@ static bool make_nand(const std::string& path, const u8* es_keyY, const Config& 
     {
         FILE* f = fopen((path + ".tmp").c_str(), "wb");
         if (!f) return false;
-        u8 foot[0x40] = {};
-        memcpy(foot, "DSi eMMC CID/CPU", 16);
-        static const u8 cid[16] = {0x42, 0x41, 0x4E, 0x41, 0x4E, 0x41, 0x44, 0x53, 0x01, 0x00, 0x00, 0x00, 0x15, 0x01, 0x00, 0x00};
-        memcpy(foot + 16, cid, 16);
-        const uint64_t console_id = 0x08A15E0042414E41ull;  // (an invented one, in a DSi's range)
-        memcpy(foot + 32, &console_id, 8);
-        const bool ok = ftruncate(fileno(f), size) == 0 && fseeko(f, size, SEEK_SET) == 0 && fwrite(foot, 1, sizeof foot, f) == sizeof foot;
+        const auto foot = own_nand_footer();
+        const bool ok = ftruncate(fileno(f), size) == 0 && fseeko(f, size, SEEK_SET) == 0 && fwrite(foot.data(), 1, foot.size(), f) == foot.size();
         if (fclose(f) != 0 || !ok) {
             unlink((path + ".tmp").c_str());
             return false;
@@ -538,6 +555,8 @@ std::optional<DSi_NAND::NANDImage> Emu::setup_nand(const std::array<uint8_t, 0x1
         }
         if (!make_nand(copy, &arm7i[0x8308], cfg_)) return std::nullopt;
     }
+    if (!have_user && !write_second_footer(copy))
+        Log(LogLevel::Warn, "[dsi] %s: the footer's second copy couldn't be written\n", copy.c_str());
     Platform::FileHandle* f = Platform::OpenFile(copy, Platform::FileMode::ReadWriteExisting);
     if (!f) return std::nullopt;
     DSi_NAND::NANDImage img(f, &arm7i[0x8308]);
