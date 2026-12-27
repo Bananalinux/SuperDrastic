@@ -663,11 +663,12 @@ void Emu::export_dsi_saves() {
 void Emu::dsi_boot_data() {
     if (!dsi_ || !dsi_nand_ || !nds_ || nds_->ConsoleType != 1) return;
     if (!cfg_.flag("dsi.boot_data", true)) return;
-    const u8* rom = nds_->NDSCartSlot.GetCart() ? nds_->NDSCartSlot.GetCart()->GetROM() : nullptr;
-    if (!rom) return;
+    const NDSCart::CartCommon* cart = nds_->NDSCartSlot.GetCart();
+    const u8* rom = cart ? cart->GetROM() : nullptr;
+    if (!rom || cart->GetROMLength() < 0x240) return;  // (the DSi header fields read below end there)
     DSi& dsi = static_cast<DSi&>(*nds_);
     const u32 list = le32(rom + 0x1D4), access = le32(rom + 0x1B4);
-    if (list < 0x02000000 || list >= 0x04000000) return;
+    if (list < 0x02000000 || list > 0x04000000 - 0x400) return;  // (0x400 bytes are written there)
 
     // SD/MMC register access (SCFG_EXT7 bit 18) when the header's SCFG_EXT7 (0x1B8) sets it
     if (le32(rom + 0x1B8) & (1u << 18)) dsi.SCFG_EXT[1] |= (1u << 18);
