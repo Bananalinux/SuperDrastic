@@ -68,7 +68,8 @@ bool write_file_durable(const std::string& path, const void* data, size_t len) {
         }
         done += (size_t)n;
     }
-    if (fsync(fd) != 0 || close(fd) != 0) {
+    const bool synced = fsync(fd) == 0;
+    if (close(fd) != 0 || !synced) {
         unlink(tmp.c_str());
         return false;
     }
