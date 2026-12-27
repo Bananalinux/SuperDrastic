@@ -8,21 +8,17 @@
 #include <dirent.h>
 #include <string>
 #include <vector>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include "NDS.h"
+#include "Platform.h"
+#include "SPI_Firmware.h"
 #include "cia.h"
 #include "config.h"
 #include "emu.h"
 #include "ffspeed.h"
-#include <sys/stat.h>
-#include <unistd.h>
-
-#include "Platform.h"
-#include "SPI_Firmware.h"
-#include "config.h"
-#include "emu.h"
 extern "C" {
 #include "lang.h"  // (the menu's language, as menu.c has it)
 }
@@ -259,72 +255,6 @@ static void test_mic() {
     }
 }
 
-// kms.ff_speed as the in-game menu saves it ("max" for Max) and as numbers (BananaLinux: Max came back as 2x)
-static void test_ff_speed() {
-    CHECK(ff_speed_of("max") == 99);
-    CHECK(ff_speed_of("3") == 3);
-    CHECK(ff_speed_of("2") == 2);
-    CHECK(ff_speed_of("99") == 99);
-    CHECK(ff_speed_of("4") == 99);
-    CHECK(ff_speed_of("") == 2);
-    CHECK(ff_speed_of("fast") == 2);
-}
-
-#if defined(JIT_ENABLED) && !defined(BANANADS_JIT)
-// melonDS #2816: Thumb's PC-relative LDR reads a word-aligned literal even at PC = 2 mod 4.
-// Compiling a block interprets it once; enter it again to exercise the generated load.
-static void test_thumb_literals() {
-    using melonDS::CPUExecuteMode;
-    auto nds = std::make_unique<melonDS::NDS>();
-    nds->Reset();
-    // Execute the ARM9 directly. Normally RunFrame sets the console for JIT memory accesses.
-    auto* previous = melonDS::NDS::Current;
-    melonDS::NDS::Current = nds.get();
-    nds->CurCPU = 0;
-    CHECK(nds->IsJITEnabled());
-    CHECK(nds->JIT.LiteralOptimizationsEnabled());
-    auto& cpu = nds->ARM9;
-    for (uint32_t offset : {0u, 2u}) {
-        const uint32_t base = 0x02001000 + offset * 0x100;
-        const uint32_t pool = base + 64;
-        // ldr r0, [pc, #60]; b .  (preceded by a nop in the halfword-offset case)
-        cpu.DataWrite32(base, offset ? 0x480f46c0 : 0xe7fe480f);
-        cpu.DataWrite32(base + 4, 0xe7fee7fe);
-        auto load = [&](bool jit) {
-            cpu.R[0] = 0;
-            cpu.JumpTo((base + offset) | 1);
-            nds->ARM9Target = nds->ARM9Timestamp + 128;
-            if (jit) cpu.Execute<CPUExecuteMode::JIT>();
-            else cpu.Execute<CPUExecuteMode::Interpreter>();
-            return cpu.R[0];
-        };
-        for (uint32_t value : {0x12345678u, 0x4a8u, 0x76543210u}) {
-            cpu.DataWrite32(pool, value);
-            CHECK(load(false) == value);
-            CHECK(load(true) == value);
-            uint32_t actual = load(true);
-            if (actual != value)
-                fprintf(stderr, "Thumb LDR at +%u: compiled %#x, expected %#x\n", offset, actual, value);
-            CHECK(actual == value);
-        }
-    }
-    // ARM code's literals, unchanged by the Thumb fix: ldr r0, [pc, #56]; b .
-    const uint32_t base = 0x02002000;
-    cpu.DataWrite32(base, 0xe59f0038);
-    cpu.DataWrite32(base + 4, 0xeafffffe);
-    for (uint32_t value : {0x12345678u, 0x4a8u, 0x76543210u}) {
-        cpu.DataWrite32(base + 64, value);
-        for (int run = 0; run < 2; run++) {  // compile, then the compiled block
-            cpu.R[0] = 0;
-            cpu.JumpTo(base);
-            nds->ARM9Target = nds->ARM9Timestamp + 128;
-            cpu.Execute<CPUExecuteMode::JIT>();
-            CHECK(cpu.R[0] == value);
-        }
-    }
-    melonDS::NDS::Current = previous;
-}
-#endif
 static long file_size(const std::string& path) {
     struct stat st;
     return stat(path.c_str(), &st) == 0 ? (long)st.st_size : -1;
@@ -421,9 +351,75 @@ static void test_wfc() {
     unlink((path + ".bad").c_str());
     rmdir(dir);
     unsetenv("BANANADS_DATA");
-// the in-game Fast-forward row: Off, 2x, 3x, Max (frontend_kms mh_opt_get/mh_opt_set)
-// the in-game Fast-forward row: live Off, 2x, 3x, Max, with the saved speed named while Off
-// (frontend_kms mh_opt_get/mh_opt_set)
+}
+
+// kms.ff_speed as the in-game menu saves it ("max" for Max) and as numbers (BananaLinux: Max came back as 2x)
+static void test_ff_speed() {
+    CHECK(ff_speed_of("max") == 99);
+    CHECK(ff_speed_of("3") == 3);
+    CHECK(ff_speed_of("2") == 2);
+    CHECK(ff_speed_of("99") == 99);
+    CHECK(ff_speed_of("4") == 99);
+    CHECK(ff_speed_of("") == 2);
+    CHECK(ff_speed_of("fast") == 2);
+}
+
+#if defined(JIT_ENABLED) && !defined(BANANADS_JIT)
+// melonDS #2816: Thumb's PC-relative LDR reads a word-aligned literal even at PC = 2 mod 4.
+// Compiling a block interprets it once; enter it again to exercise the generated load.
+static void test_thumb_literals() {
+    using melonDS::CPUExecuteMode;
+    auto nds = std::make_unique<melonDS::NDS>();
+    nds->Reset();
+    // Execute the ARM9 directly. Normally RunFrame sets the console for JIT memory accesses.
+    auto* previous = melonDS::NDS::Current;
+    melonDS::NDS::Current = nds.get();
+    nds->CurCPU = 0;
+    CHECK(nds->IsJITEnabled());
+    CHECK(nds->JIT.LiteralOptimizationsEnabled());
+    auto& cpu = nds->ARM9;
+    for (uint32_t offset : {0u, 2u}) {
+        const uint32_t base = 0x02001000 + offset * 0x100;
+        const uint32_t pool = base + 64;
+        // ldr r0, [pc, #60]; b .  (preceded by a nop in the halfword-offset case)
+        cpu.DataWrite32(base, offset ? 0x480f46c0 : 0xe7fe480f);
+        cpu.DataWrite32(base + 4, 0xe7fee7fe);
+        auto load = [&](bool jit) {
+            cpu.R[0] = 0;
+            cpu.JumpTo((base + offset) | 1);
+            nds->ARM9Target = nds->ARM9Timestamp + 128;
+            if (jit) cpu.Execute<CPUExecuteMode::JIT>();
+            else cpu.Execute<CPUExecuteMode::Interpreter>();
+            return cpu.R[0];
+        };
+        for (uint32_t value : {0x12345678u, 0x4a8u, 0x76543210u}) {
+            cpu.DataWrite32(pool, value);
+            CHECK(load(false) == value);
+            CHECK(load(true) == value);
+            uint32_t actual = load(true);
+            if (actual != value)
+                fprintf(stderr, "Thumb LDR at +%u: compiled %#x, expected %#x\n", offset, actual, value);
+            CHECK(actual == value);
+        }
+    }
+    // ARM code's literals, unchanged by the Thumb fix: ldr r0, [pc, #56]; b .
+    const uint32_t base = 0x02002000;
+    cpu.DataWrite32(base, 0xe59f0038);
+    cpu.DataWrite32(base + 4, 0xeafffffe);
+    for (uint32_t value : {0x12345678u, 0x4a8u, 0x76543210u}) {
+        cpu.DataWrite32(base + 64, value);
+        for (int run = 0; run < 2; run++) {  // compile, then the compiled block
+            cpu.R[0] = 0;
+            cpu.JumpTo(base);
+            nds->ARM9Target = nds->ARM9Timestamp + 128;
+            cpu.Execute<CPUExecuteMode::JIT>();
+            CHECK(cpu.R[0] == value);
+        }
+    }
+    melonDS::NDS::Current = previous;
+}
+#endif
+
 // the in-game Fast-forward row: the live state (Off, 2x, 3x, Max) and, while it is off, the speed saved for
 // the next launch and for the hotkey (frontend_kms mh_opt_get / mh_opt_value_name / mh_opt_set, through ffspeed.h)
 static void test_ff_menu() {
@@ -531,51 +527,6 @@ static bool write_text_file(const std::string& path, const std::string& text) {
 // pieces -- and the words the row is built from ("Off", "Max") are in every language's table.
 static void test_ff_menu_language() {
     char dir_tmpl[] = "/tmp/bananads-lang-XXXXXX";
-// DSiWare saves (R043): an external save of the wrong length must not replace the NAND's, and an export must never
-// leave half a save where the good one was.
-static std::string read_bytes(const std::string& path) {
-    std::string out;
-    if (FILE* f = fopen(path.c_str(), "rb")) {
-        char buf[4096];
-        size_t n;
-        while ((n = fread(buf, 1, sizeof buf, f)) > 0) out.append(buf, n);
-        fclose(f);
-    }
-    return out;
-}
-
-static bool write_bytes(const std::string& path, size_t n, char c) {
-    FILE* f = fopen(path.c_str(), "wb");
-    if (!f) return false;
-    std::vector<char> b(n, c);
-    const bool ok = n == 0 || fwrite(b.data(), 1, n, f) == n;
-    return fclose(f) == 0 && ok;
-}
-
-static bool write_str(const std::string& path, const std::string& b) {
-    FILE* f = fopen(path.c_str(), "wb");
-    if (!f) return false;
-    const bool ok = b.empty() || fwrite(b.data(), 1, b.size(), f) == b.size();
-    return fclose(f) == 0 && ok;
-}
-
-// the bytes are in one of the files of the folder (a save that was replaced is kept beside the new one)
-static bool bytes_in_dir(const std::string& dir, const std::string& bytes) {
-    DIR* dp = opendir(dir.c_str());
-    if (!dp) return false;
-    bool found = false;
-    while (dirent* e = readdir(dp)) {
-        if (read_bytes(dir + "/" + e->d_name) == bytes) {
-            found = true;
-            break;
-        }
-    }
-    closedir(dp);
-    return found;
-}
-
-static void test_dsi_saves() {
-    char dir_tmpl[] = "/tmp/bananads-save-test-XXXXXX";
     char* dir = mkdtemp(dir_tmpl);
     CHECK(dir != nullptr);
     if (!dir) return;
@@ -633,6 +584,8 @@ static void test_dsi_saves() {
     unlink((d + "/ww.tsv").c_str());
     unlink((d + "/vv.tsv").c_str());
     rmdir(d.c_str());
+}
+
 // cia_parse on a made-up .cia and on crafted ones: a 64-bit content size near 2^64 wrapped the bounds check and the
 // TMD was read past the end of the file (ASan: SEGV in be32)
 static void put32le(uint8_t* p, uint32_t v) { p[0] = v; p[1] = v >> 8; p[2] = v >> 16; p[3] = v >> 24; }
@@ -677,6 +630,57 @@ static void test_cia() {
     std::vector<uint8_t> shorttmd = make_cia(0x400, 0x400);
     put32le(&shorttmd[16], 0x300);
     CHECK(!cia_parse(shorttmd.data(), shorttmd.size(), c));
+}
+
+// DSiWare saves (R043): an external save of the wrong length must not replace the NAND's, and an export must never
+// leave half a save where the good one was.
+static std::string read_bytes(const std::string& path) {
+    std::string out;
+    if (FILE* f = fopen(path.c_str(), "rb")) {
+        char buf[4096];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof buf, f)) > 0) out.append(buf, n);
+        fclose(f);
+    }
+    return out;
+}
+
+static bool write_bytes(const std::string& path, size_t n, char c) {
+    FILE* f = fopen(path.c_str(), "wb");
+    if (!f) return false;
+    std::vector<char> b(n, c);
+    const bool ok = n == 0 || fwrite(b.data(), 1, n, f) == n;
+    return fclose(f) == 0 && ok;
+}
+
+static bool write_str(const std::string& path, const std::string& b) {
+    FILE* f = fopen(path.c_str(), "wb");
+    if (!f) return false;
+    const bool ok = b.empty() || fwrite(b.data(), 1, b.size(), f) == b.size();
+    return fclose(f) == 0 && ok;
+}
+
+// the bytes are in one of the files of the folder (a save that was replaced is kept beside the new one)
+static bool bytes_in_dir(const std::string& dir, const std::string& bytes) {
+    DIR* dp = opendir(dir.c_str());
+    if (!dp) return false;
+    bool found = false;
+    while (dirent* e = readdir(dp)) {
+        if (read_bytes(dir + "/" + e->d_name) == bytes) {
+            found = true;
+            break;
+        }
+    }
+    closedir(dp);
+    return found;
+}
+
+static void test_dsi_saves() {
+    char dir_tmpl[] = "/tmp/bananads-save-test-XXXXXX";
+    char* dir = mkdtemp(dir_tmpl);
+    CHECK(dir != nullptr);
+    if (!dir) return;
+    const std::string d = dir;
     const std::string save = d + "/game.public.sav";
     const std::string tmp = save + ".tmp";
     const uint32_t full = 0x2000, half = full / 2;
@@ -813,6 +817,7 @@ static void test_dsi_save_cycles() {
     rmdir(d.c_str());
 }
 
+
 int main() {
     test_sqrt64();
     test_config();
@@ -822,8 +827,8 @@ int main() {
     test_wifi_names();
     test_dns_frames();
     test_mic();
-    test_ff_speed();
     test_wfc();
+    test_ff_speed();
     test_ff_menu();
     test_ff_menu_language();
     test_cia();
