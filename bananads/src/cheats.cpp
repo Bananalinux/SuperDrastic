@@ -97,13 +97,16 @@ static int region_rank(const std::string& name, char region) {
     case 'F': own = "France"; europe = true; break;
     case 'I': own = "Italy"; europe = true; break;
     case 'S': own = "Spain"; europe = true; break;
-    case 'P': case 'V': case 'X': case 'Y': case 'Z': case 'H': own = "Europe"; break;
+    case 'H': own = "Netherlands"; europe = true; break;
+    case 'R': own = "Russia"; europe = true; break;
+    case 'P': case 'V': case 'X': case 'Y': case 'Z': own = "Europe"; break;
     default: return has("USA") ? 1 : has("Europe") ? 2 : 3;  // (O, worldwide, and homebrew: any)
     }
     if (has(own)) return 1;
     if (europe && has("Europe")) return 2;
     if (has("World")) return 3;
-    for (const char* r : {"USA", "Europe", "Japan", "Korea", "China", "Australia", "Germany", "France", "Italy", "Spain"})
+    for (const char* r : {"USA", "Europe", "Japan", "Korea", "China", "Australia", "Germany", "France", "Italy", "Spain",
+                          "Netherlands", "Russia", "Taiwan", "Asia", "Canada", "Brazil"})
         if (has(r)) return 99;
     return 4;  // (a name without a region)
 }

@@ -841,6 +841,11 @@ static void test_cheat_region() {
     CHECK(pick("Game (Undub)", 'E') == "Game (USA).cht");
     CHECK(pick("Game (Undub)", 'P') == "");  // (another region's codes: none)
     CHECK(pick("Game (USA)", 'P') == "Game (USA).cht");  // (the ROM's own name is the user's word)
+    put("Other (Taiwan)");
+    CHECK(pick("Other (Undub)", 'E') == "");  // (a region no DS game code stands for is another region too)
+    put("Other (Netherlands)");
+    CHECK(pick("Other (Undub)", 'H') == "Other (Netherlands).cht");
+    CHECK(pick("Other (Undub)", 'P') == "");
     put("Game (Europe) (En,Fr)");
     CHECK(pick("Game (Undub)", 'P') == "Game (Europe) (En,Fr).cht");
     CHECK(pick("Game (Undub)", 'D') == "Game (Europe) (En,Fr).cht");
@@ -850,7 +855,7 @@ static void test_cheat_region() {
     CHECK(pick("Game (Undub)", 'D') == "Game (Germany).cht");
     put("Game");
     CHECK(pick("Game (Undub)", 'J') == "Game.cht");
-    for (const char* n : {"Game (USA)", "Game (Europe) (En,Fr)", "Game (Germany)", "Game"})
+    for (const char* n : {"Game (USA)", "Game (Europe) (En,Fr)", "Game (Germany)", "Game", "Other (Taiwan)", "Other (Netherlands)"})
         unlink((dir + "/" + n + ".cht").c_str());
     rmdir((dir + "/mch").c_str());
     CHECK(rmdir(tmp) == 0);
