@@ -52,7 +52,8 @@ bool dsi_save_file_ok(const std::string& path, uint32_t expected_size, uint64_t*
 
 // Export one save: `write` writes it to `path + ".tmp"`; this checks that the whole save was written (its length is
 // `expected_size`), fsyncs it and renames it over `path`. On any failure `path` is left as it was and the temporary
-// is removed, so an interrupted export can't replace a good save with half of one.
+// is removed, so an interrupted export can't replace a good save with half of one. (Where the file system has no
+// links, FAT and exFAT, `path` is missing for a moment between two renames; the NAND holds the save then.)
 //
 // The file `path` held is kept, and where depends on what it is: a file of `expected_size` bytes is the previous
 // export and becomes `path + ".bak"` (which the next successful export rotates away, as before). Any other file
@@ -189,6 +190,7 @@ private:
     const melonDS::NDSCart::CartCommon* dsi_cart_ = nullptr;  // (the game's, while make_dsi runs)
     bool dsi_nand_ = false;  // the NAND's working copy is in
     uint32_t dsi_title_cat_ = 0, dsi_title_id_ = 0;
+    std::string dsi_nand_path_;  // (the working copy's)
     bool dsi_ = false;       // a DSi, not a DS
     bool dsi_bios_ = false;  // the DSi's own BIOS images, not the free ones
     bool dsi_user_nand_ = false;  // the NAND is a copy of the user's dsi_nand.bin (keeps its own region)

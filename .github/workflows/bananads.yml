@@ -34,6 +34,8 @@ jobs:
             2>&1 | tee smoke/log.txt
           grep -q '600 frames' smoke/log.txt
           test -s smoke/frame600.ppm
+      - name: DSiWare saves (replaced, removed titles, starts cut short) are never lost
+        run: python3 bananads/tests/dsiware_saves.py build-pc/bananads stressrom/out/dsstress-L3.nds
       - name: Frames drawn straight into the frontend's buffers (frontend=kms's path) are the same as copied ones
         run: |
           python3 bananads/tests/ds2dtest/build.py

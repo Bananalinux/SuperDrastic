@@ -123,12 +123,22 @@ bool dsi_save_file_ok(const std::string& path, uint32_t expected_size, uint64_t*
     return true;
 }
 
+// a rename is on the disk once its folder is
+static bool sync_folder_of(const std::string& path) {
+    const size_t s = path.find_last_of('/');
+    const int fd = open(s == std::string::npos ? "." : path.substr(0, s + 1).c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return false;
+    const bool ok = fsync(fd) == 0 || errno == EINVAL;  // (EINVAL: a file system without it)
+    close(fd);
+    return ok;
+}
+
 // A name no export ever rotates. The export keeps its own previous save as ".bak" and overwrites that on the next
 // successful export, so a file that must stay recoverable for good cannot live there. An existing copy is never
-// overwritten: the next free ".rejected", ".rejected.1", ... is used instead.
-static std::string dsi_rejected_name(const std::string& path) {
+// overwritten: the next free ".rejected", ".rejected.1", ... (`what`: ".rejected") is used instead.
+static std::string dsi_kept_name(const std::string& path, const std::string& what) {
     for (int n = 0; n < 1000; n++) {
-        const std::string cand = n == 0 ? path + ".rejected" : path + ".rejected." + std::to_string(n);
+        const std::string cand = n == 0 ? path + what : path + what + "." + std::to_string(n);
         struct stat st{};
         if (lstat(cand.c_str(), &st) != 0) return cand;
     }
@@ -162,13 +172,18 @@ bool dsi_save_export_atomic(const std::string& path, uint32_t expected_size,
     if (ok && had_old) {
         if (!S_ISREG(st.st_mode)) ok = false;  // not a file: refuse, as before, rather than move it aside
         else {
-            moved = (uint64_t)st.st_size == expected_size ? bak : dsi_rejected_name(path);
+            moved = (uint64_t)st.st_size == expected_size ? bak : dsi_kept_name(path, ".rejected");
             ok = !moved.empty();
-            moved_ok = ok && rename(path.c_str(), moved.c_str()) == 0;
+            // a second name for it, so `path` is there all along; a rename where the card has no links (FAT, exFAT)
+            if (ok) {
+                if (moved == bak) unlink(bak.c_str());
+                moved_ok = link(path.c_str(), moved.c_str()) == 0 || rename(path.c_str(), moved.c_str()) == 0;
+            }
             ok = moved_ok;
         }
     }
     if (ok && rename(tmp.c_str(), path.c_str()) == 0) {
+        sync_folder_of(path);
         if (replaced_kept_as) *replaced_kept_as = moved;
         return true;
     }
@@ -455,9 +470,79 @@ static std::string removed_save_path(const std::string& dir, u32 id, const char*
     return dir + name + ext;
 }
 
+// What is known of one of a title's save files outside the NAND: its bytes (a hash) when BananaDS last wrote it or
+// took it in. A file that has other bytes now was put there by the user and goes into the NAND; one that hasn't is
+// what the NAND's save came from. File times can't tell that: the NAND is one file for every title, and a handheld's
+// clock may be wrong. `pending`: the NAND's save isn't the title's yet (installed or being written, and the start was
+// cut short), so whatever is outside goes in, however old.
+struct SaveMark {
+    bool pending = false;
+    std::string hash;  // "none": there was no such file; empty: nothing is known
+    std::string file;  // which file it was: another save folder or ROM name is another file
+    bool knows(const std::string& path) const { return !hash.empty() && file == path; }
+};
+
+static std::string save_mark_path(const std::string& nand, u32 cat, u32 id, const char* ext) {
+    char name[64];
+    snprintf(name, sizeof name, ".saves/%08x-%08x", cat, id);
+    return nand + name + ext;
+}
+
+static SaveMark read_save_mark(const std::string& path) {
+    SaveMark k;
+    std::ifstream f(path);
+    std::string state;
+    if (std::getline(f, state) && std::getline(f, k.hash) && std::getline(f, k.file) && !f.eof())
+        k.pending = state == "pending";
+    else
+        k = SaveMark();
+    return k;
+}
+
+static bool write_save_mark(const std::string& path, const SaveMark& k) {
+    mkdirs(path.substr(0, path.find_last_of('/')));
+    const std::string s = std::string(k.pending ? "pending" : "ok") + "\n" + k.hash + "\n" + k.file + "\n";
+    return write_file_atomic(path, s.data(), s.size()) && sync_folder_of(path);
+}
+
+static std::string save_hash(const std::vector<uint8_t>& b) {
+    uint64_t h = 0xCBF29CE484222325ull;  // FNV-1a
+    for (uint8_t c : b) h = (h ^ c) * 0x100000001B3ull;
+    char s[40];
+    snprintf(s, sizeof s, "%016llx-%zx", (unsigned long long)h, b.size());
+    return s;
+}
+
+// a title's save as the NAND has it; empty: none of that length, or it can't be read
+static std::vector<uint8_t> read_nand_save(u32 cat, u32 id, const char* ext, uint32_t size) {
+    char path[128];
+    snprintf(path, sizeof path, "0:/title/%08x/%08x/data/%s", cat, id, ext + 1);  // (ext: ".public.sav")
+    std::vector<uint8_t> b;
+    FF_FIL f;
+    if (f_open(&f, path, FA_READ) != FR_OK) return b;
+    if (f_size(&f) == size) {
+        b.resize(size);
+        UINT got = 0;
+        if (f_read(&f, b.data(), size, &got) != FR_OK || got != size) b.clear();
+    }
+    f_close(&f);
+    return b;
+}
+
+// what was written to the NAND is on the disk (fatfs has closed its files by now)
+static bool sync_nand(Platform::FileHandle* f, const std::string& path) {
+    if (!Platform::FileFlush(f)) return false;
+    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    const bool ok = fsync(fd) == 0;
+    return close(fd) == 0 && ok;
+}
+
 // Copies a title's saves out of the NAND before it is removed: the export at its last quit may have failed or never
-// run. They get the NAND's time, so a later external save still wins. False: not all copied, the title must stay.
-static bool keep_title_saves(DSi_NAND::NANDMount& m, const std::string& dir, u32 cat, u32 id, time_t nand_time) {
+// run. They get the NAND's time, for a start that knows nothing more (SaveMark). False: not all copied, the title
+// must stay.
+static bool keep_title_saves(DSi_NAND::NANDMount& m, const std::string& dir, const std::string& nand, u32 cat, u32 id,
+                             time_t nand_time) {
     u32 version = 0xFFFFFFFF;
     NDSHeader h{};
     m.GetTitleInfo(cat, id, version, &h, nullptr);
@@ -467,6 +552,7 @@ static bool keep_title_saves(DSi_NAND::NANDMount& m, const std::string& dir, u32
         {DSi_NAND::TitleData_PrivateSav, ".private.sav", h.DSiPrivateSavSize}};
     for (const auto& sv : saves) {
         if (sv.size == 0) continue;
+        if (read_save_mark(save_mark_path(nand, cat, id, sv.ext)).pending) continue;  // (not the title's save yet)
         const std::string p = removed_save_path(dir, id, sv.ext);
         mkdirs(p.substr(0, p.find_last_of('/')));
         if (!dsi_save_export_atomic(p, sv.size, [&](const std::string& tmp) {
@@ -622,11 +708,42 @@ std::optional<DSi_NAND::NANDImage> Emu::setup_nand(const std::array<uint8_t, 0x1
                 Log(LogLevel::Error, "[dsi] the NAND's file system doesn't mount\n");
                 return std::nullopt;
             }
+            // The game's saves can't be made sure of: it runs without the NAND, so that nothing of them is replaced
+            auto give_up = [&](const char* why) {
+                Log(LogLevel::Error, "[dsi] %s: the game runs without its saves, which are left as they are\n", why);
+                notice("DSiWare saves aren't available", "nothing is saved this time (is the card full?)");
+                dsi_title_cat_ = dsi_title_id_ = 0;
+                return std::nullopt;
+            };
+            const size_t len = (size_t)le32(rom + 0x210) ? std::min((size_t)le32(rom + 0x210), (size_t)dsi_cart_->GetROMLength())
+                                                        : (size_t)dsi_cart_->GetROMLength();
+            const char* const exts[] = {".public.sav", ".private.sav"};
+            bool exists = m.TitleExists(cat, id);
+            if (exists) {
+                // An install a power cut or a full NAND (0.6.0) cut short is done again. In the user's NAND only one
+                // of BananaDS's own: the titles that came with it are left alone
+                bool pending = false;
+                for (const char* ext : exts) pending |= read_save_mark(save_mark_path(copy, cat, id, ext)).pending;
+                u32 version = 0xFFFFFFFF;
+                NDSHeader h{};
+                m.GetTitleInfo(cat, id, version, &h, nullptr);
+                const bool whole = version != 0xFFFFFFFF && title_app_complete(cat, id, version, len);
+                if (!whole && (pending || !have_user) &&
+                    (pending || keep_title_saves(m, dir, copy, cat, id, nand_time))) {
+                    Log(LogLevel::Warn, "[dsi] title %08x/%08x isn't whole in the NAND: installing it again\n", cat, id);
+                    m.DeleteTitle(cat, id);
+                    exists = false;
+                }
+            }
             bool installed = false;
-            if (!m.TitleExists(cat, id)) {
+            if (!exists) {
+                for (const char* ext : exts) {  // (until its saves are in: SaveMark)
+                    const std::string mark = save_mark_path(copy, cat, id, ext);
+                    SaveMark k = read_save_mark(mark);
+                    k.pending = true;
+                    if (!write_save_mark(mark, k)) return give_up("the state of its saves can't be written");
+                }
                 DSi_TMD::TitleMetadata tmd;
-                const size_t len = (size_t)le32(rom + 0x210) ? std::min((size_t)le32(rom + 0x210), (size_t)dsi_cart_->GetROMLength())
-                                                            : (size_t)dsi_cart_->GetROMLength();
                 make_tmd(tmd, cia_tmd_, rom, len);
                 auto install = [&] {
                     return m.ImportTitle(rom, len, tmd, false) &&
@@ -640,7 +757,7 @@ std::optional<DSi_NAND::NANDImage> Emu::setup_nand(const std::array<uint8_t, 0x1
                     m.ListTitles(0x00030004, others);
                     size_t removed = 0;
                     for (u32 other : others) {
-                        if (!keep_title_saves(m, dir, 0x00030004, other, nand_time)) {
+                        if (!keep_title_saves(m, dir, copy, 0x00030004, other, nand_time)) {
                             Log(LogLevel::Warn, "[dsi] title %08x's saves couldn't be copied: it stays in the NAND\n",
                                 other);
                             continue;
@@ -669,34 +786,77 @@ std::optional<DSi_NAND::NANDImage> Emu::setup_nand(const std::array<uint8_t, 0x1
             const struct { int type; const char* ext; uint32_t size; const char* name; } saves[] = {
                 {DSi_NAND::TitleData_PublicSav, ".public.sav", title_header.DSiPublicSavSize, "public"},
                 {DSi_NAND::TitleData_PrivateSav, ".private.sav", title_header.DSiPrivateSavSize, "private"}};
+            std::vector<std::pair<std::string, SaveMark>> marks;  // written once the NAND is on the disk
+            bool wrote = installed;
             for (auto& sv : saves) {
                 if (sv.size == 0) continue;  // this title has no save of that kind
-                std::string p = base + sv.ext;
-                // (installed: the title was just put into a NAND it wasn't in, so the NAND's save is a blank one)
-                if (!(fresh || installed || mtime_of(p) > nand_time)) continue;
-                if (installed) {  // its save from when it was removed, unless the external one is as new
-                    const std::string kept = removed_save_path(dir, id, sv.ext);
-                    if (dsi_save_file_ok(kept, sv.size) &&
-                        (!dsi_save_file_ok(p, sv.size) || mtime_of(kept) > mtime_of(p)))
-                        p = kept;
-                }
-                struct stat pst{};
-                if (stat(p.c_str(), &pst) != 0) continue;
+                const std::string p = base + sv.ext, file = absolute_path(p);
+                const std::string mark = save_mark_path(copy, cat, id, sv.ext);
+                const SaveMark was = read_save_mark(mark);
+                const bool known = was.knows(file);
+                // (blank: the NAND's save is an empty one, or from before BananaDS had this NAND)
+                const bool blank = fresh || installed || was.pending;
+
+                std::vector<uint8_t> theirs, ours;  // the file beside the game; the NAND's, or from when it was removed
                 uint64_t actual = 0;
-                if (!dsi_save_file_ok(p, sv.size, &actual)) {
-                    // (the external one is left alone here; the export at the quit moves it to a name it never rotates)
+                struct stat pst{};
+                if (dsi_save_file_ok(p, sv.size, &actual)) {
+                    if (!read_file(p, theirs) || theirs.size() != sv.size) return give_up("a save beside the game can't be read");
+                } else if (stat(p.c_str(), &pst) == 0) {
+                    // (left alone here; the export at the quit moves it to a name it never rotates)
                     Log(LogLevel::Warn,
                         "[dsi] %s is %llu bytes, but the title's %s save is %u bytes: keeping the NAND's save\n",
                         p.c_str(), (unsigned long long)actual, sv.name, sv.size);
-                    continue;
                 }
-                if (m.ImportTitleData(cat, id, sv.type, absolute_path(p).c_str()))
-                    Log(LogLevel::Info, "[dsi] save %s into the NAND\n", p.c_str());
+                const std::vector<uint8_t> in_nand = read_nand_save(cat, id, sv.ext, sv.size);
+                const std::string kept = removed_save_path(dir, id, sv.ext);
+                if (!blank) ours = in_nand;
+                else if (dsi_save_file_ok(kept, sv.size) && (!read_file(kept, ours) || ours.size() != sv.size))
+                    return give_up("a save from when the title was removed can't be read");
+
+                bool take_theirs = false;
+                if (!theirs.empty()) {
+                    if (ours.empty()) take_theirs = true;
+                    else if (known) take_theirs = save_hash(theirs) != was.hash;
+                    else take_theirs = blank ? mtime_of(p) >= mtime_of(kept) : mtime_of(p) > nand_time;
+                }
+                // the one not taken is kept beside the game, unless it is known to be what the other one came from
+                if (!theirs.empty() && !ours.empty() && theirs != ours) {
+                    const std::vector<uint8_t>& other = take_theirs ? ours : theirs;
+                    if (!known || save_hash(other) != was.hash) {
+                        const std::string aside = dsi_kept_name(p, take_theirs ? ".nand" : ".older");
+                        if (aside.empty() || !write_file_atomic(aside, other.data(), other.size()) || !sync_folder_of(aside))
+                            return give_up("a save that differs from the NAND's can't be kept");
+                        Log(LogLevel::Warn, "[dsi] two different %s saves: %s is used, the other is kept as %s\n", sv.name,
+                            take_theirs ? p.c_str() : "the NAND's", aside.c_str());
+                    }
+                }
+                const std::vector<uint8_t>& use = take_theirs ? theirs : ours;
+                if (!use.empty() && use != in_nand) {
+                    const std::string from = take_theirs ? p : kept;
+                    SaveMark k = was;
+                    k.pending = true;
+                    if (!was.pending && !write_save_mark(mark, k)) return give_up("the state of its saves can't be written");
+                    // (melonDS doesn't report a write the full NAND cut short: it is read back)
+                    if (!m.ImportTitleData(cat, id, sv.type, absolute_path(from).c_str()) ||
+                        read_nand_save(cat, id, sv.ext, sv.size) != use)
+                        return give_up("a save couldn't be written into the NAND");
+                    wrote = true;
+                    Log(LogLevel::Info, "[dsi] save %s into the NAND\n", from.c_str());
+                }
+                SaveMark now;
+                now.hash = theirs.empty() ? "none" : save_hash(theirs);
+                now.file = file;
+                if (wrote || was.pending || was.hash != now.hash || was.file != now.file) marks.emplace_back(mark, now);
             }
+            if (wrote && !sync_nand(img.GetFile(), copy)) return give_up("the NAND couldn't be written to the card");
+            for (const auto& [mark, k] : marks)
+                if (!write_save_mark(mark, k)) return give_up("the state of its saves can't be written");
         }
     }
     dsi_nand_ = true;
     dsi_user_nand_ = have_user;
+    dsi_nand_path_ = copy;
     return img;
 }
 
@@ -719,6 +879,9 @@ void Emu::export_dsi_saves() {
     const struct { int type; const char* ext; uint32_t size; } saves[] = {
         {DSi_NAND::TitleData_PublicSav, ".public.sav", title_header.DSiPublicSavSize},
         {DSi_NAND::TitleData_PrivateSav, ".private.sav", title_header.DSiPrivateSavSize}};
+    // (on the disk before the marks say these files are what it holds)
+    const bool synced = sync_nand(img->GetFile(), dsi_nand_path_);
+    const std::string dir = dsi_nand_path_.substr(0, dsi_nand_path_.find_last_of('/'));
     for (const auto& sv : saves) {
         if (sv.size == 0) continue;  // this title has no save of that kind
         const std::string p = base + sv.ext;
@@ -737,6 +900,15 @@ void Emu::export_dsi_saves() {
             if (kept_as.size() > p.size() && kept_as.compare(0, p.size(), p) == 0 &&
                 kept_as.compare(p.size(), 9, ".rejected") == 0)
                 Log(LogLevel::Warn, "[dsi] %s was not this title's save: kept as %s\n", p.c_str(), kept_as.c_str());
+            // older than this one now; before the mark, which would make it the newer again
+            unlink(removed_save_path(dir, dsi_title_id_, sv.ext).c_str());
+            std::vector<uint8_t> b;
+            SaveMark k;
+            if (synced && read_file(p, b)) {
+                k.hash = save_hash(b);
+                k.file = absolute_path(p);
+                write_save_mark(save_mark_path(dsi_nand_path_, dsi_title_cat_, dsi_title_id_, sv.ext), k);
+            }
         }
     }
 }
