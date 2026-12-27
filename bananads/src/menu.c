@@ -1126,7 +1126,7 @@ static void draw_bottom(void) {
             bitmap(c, ic, 12, gx0 + S(16), y + (rh - 12 * k) / 2, k, sel ? C_ONSEL : C_LIGHT);
             const char *lab = id == ROW_MIC ? "Microphone" : id == ROW_CHEAT ? "Cheats" : H.opt_label(H.ctx, id - ROW_OPT);
             text_mid(c, &F_MED, lab, gx0 + S(56), y + rh / 2.0f, S(20), sel ? C_ONSEL : C_LIGHT, 0, 0);
-            char v[32] = "";
+            char v[160] = "";        /* (a translated value runs to several times the English one's bytes: ffspeed.h) */
             if (id == ROW_MIC) snprintf(v, sizeof v, "Test / blow");
             else if (id == ROW_CHEAT) {
                 int n = H.cheat_count(H.ctx), on = 0;
