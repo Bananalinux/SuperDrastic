@@ -75,8 +75,41 @@ static std::vector<melonDS::ARCode> read_cht(const std::string& path) {
     return codes;
 }
 
-// RetroArch's file for the game: the same name, else the same name without regions (the USA's first, then Europe's)
-static std::string find_cht(const std::string& game, const std::string& ra_dir) {
+// how well a file's name fits the game's region (the last letter of its game code): 1 best, 99 another region's,
+// whose codes write to addresses that mean something else in this game
+static int region_rank(const std::string& name, char region) {
+    auto has = [&](const char* r) {  // "(Europe)", "(USA, Europe)"
+        for (size_t p = name.find('('); p != std::string::npos; p = name.find('(', p + 1)) {
+            const size_t e = name.find(')', p), at = name.find(r, p);
+            if (at != std::string::npos && e != std::string::npos && at < e) return true;
+        }
+        return false;
+    };
+    const char* own = nullptr;
+    bool europe = false;
+    switch (region) {
+    case 'E': own = "USA"; break;
+    case 'J': own = "Japan"; break;
+    case 'K': own = "Korea"; break;
+    case 'C': own = "China"; break;
+    case 'U': own = "Australia"; break;
+    case 'D': own = "Germany"; europe = true; break;
+    case 'F': own = "France"; europe = true; break;
+    case 'I': own = "Italy"; europe = true; break;
+    case 'S': own = "Spain"; europe = true; break;
+    case 'P': case 'V': case 'X': case 'Y': case 'Z': case 'H': own = "Europe"; break;
+    default: return has("USA") ? 1 : has("Europe") ? 2 : 3;  // (O, worldwide, and homebrew: any)
+    }
+    if (has(own)) return 1;
+    if (europe && has("Europe")) return 2;
+    if (has("World")) return 3;
+    for (const char* r : {"USA", "Europe", "Japan", "Korea", "China", "Australia", "Germany", "France", "Italy", "Spain"})
+        if (has(r)) return 99;
+    return 4;  // (a name without a region)
+}
+
+// RetroArch's file for the game: the same name, else the same name without regions, of the game's own region
+static std::string find_cht(const std::string& game, char region, const std::string& ra_dir) {
     DIR* d = opendir(ra_dir.c_str());
     if (!d) return "";
     const std::string want = plain(game);
@@ -88,8 +121,7 @@ static std::string find_cht(const std::string& game, const std::string& ra_dir) 
         const std::string base = f.substr(0, f.size() - 4);
         int rank = 99;
         if (base == game) rank = 0;
-        else if (plain(base) == want)
-            rank = base.find("(USA") != std::string::npos ? 1 : base.find("(Europe") != std::string::npos ? 2 : 3;
+        else if (plain(base) == want) rank = region_rank(base, region);
         if (rank < best_rank || (rank == best_rank && f < best)) {
             best_rank = rank;
             best = f;
@@ -99,7 +131,7 @@ static std::string find_cht(const std::string& game, const std::string& ra_dir) 
     return best_rank < 99 ? ra_dir + "/" + best : "";
 }
 
-void Cheats::load(const std::string& game, const std::string& dir, const std::vector<std::string>& cht_dirs) {
+void Cheats::load(const std::string& game, char region, const std::string& dir, const std::vector<std::string>& cht_dirs) {
     codes_.clear();
     source_.clear();
     mch_ = dir + "/" + game + ".mch";
@@ -112,7 +144,7 @@ void Cheats::load(const std::string& game, const std::string& dir, const std::ve
     }
     for (const auto& d : cht_dirs) {  // (the card's first: a file of the user's wins over the installed one)
         if (!source_.empty()) break;
-        const std::string cht = find_cht(game, d);
+        const std::string cht = find_cht(game, region, d);
         if (!cht.empty()) {
             codes_ = read_cht(cht);
             source_ = cht;

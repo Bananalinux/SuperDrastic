@@ -895,6 +895,11 @@ void Emu::check_secure_area() {
     notice("DSi game: needs a BIOS file", ("put dsi_bios9.bin + dsi_bios7.bin in " + dir).c_str());
 }
 
+char Emu::region() const {
+    const NDSCart::CartCommon* cart = nds_ ? nds_->NDSCartSlot.GetCart() : nullptr;
+    return cart ? cart->GetHeader().GameCode[3] : 0;
+}
+
 void Emu::notice(const char* line1, const char* line2) {
     std::lock_guard<std::mutex> l(notice_mu_);
     notice1_ = line1;

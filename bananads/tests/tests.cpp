@@ -15,6 +15,7 @@
 #include "NDS.h"
 #include "Platform.h"
 #include "SPI_Firmware.h"
+#include "cheats.h"
 #include "cia.h"
 #include "config.h"
 #include "emu.h"
@@ -818,7 +819,45 @@ static void test_dsi_save_cycles() {
 }
 
 
+// (issue #62: a European game got the USA's codes, which wrote into its code)
+static void test_cheat_region() {
+    char tmp[] = "/tmp/bananads-cheats-XXXXXX";
+    CHECK(mkdtemp(tmp) != nullptr);
+    const std::string dir = tmp;
+    auto put = [&](const char* name) {
+        FILE* f = fopen((dir + "/" + name + ".cht").c_str(), "w");
+        CHECK(f != nullptr);
+        if (!f) return;
+        fputs("cheats = 1\ncheat0_desc = \"Money\"\ncheat0_code = \"02000000+00000001\"\n", f);
+        fclose(f);
+    };
+    auto pick = [&](const char* game, char region) {
+        Cheats c;
+        c.load(game, region, dir + "/mch", {dir});
+        const std::string s = c.source();
+        return s.empty() ? s : s.substr(dir.size() + 1);
+    };
+    put("Game (USA)");
+    CHECK(pick("Game (Undub)", 'E') == "Game (USA).cht");
+    CHECK(pick("Game (Undub)", 'P') == "");  // (another region's codes: none)
+    CHECK(pick("Game (USA)", 'P') == "Game (USA).cht");  // (the ROM's own name is the user's word)
+    put("Game (Europe) (En,Fr)");
+    CHECK(pick("Game (Undub)", 'P') == "Game (Europe) (En,Fr).cht");
+    CHECK(pick("Game (Undub)", 'D') == "Game (Europe) (En,Fr).cht");
+    CHECK(pick("Game (Undub)", 'J') == "");
+    CHECK(pick("Game (Undub)", 'O') == "Game (USA).cht");
+    put("Game (Germany)");
+    CHECK(pick("Game (Undub)", 'D') == "Game (Germany).cht");
+    put("Game");
+    CHECK(pick("Game (Undub)", 'J') == "Game.cht");
+    for (const char* n : {"Game (USA)", "Game (Europe) (En,Fr)", "Game (Germany)", "Game"})
+        unlink((dir + "/" + n + ".cht").c_str());
+    rmdir((dir + "/mch").c_str());
+    CHECK(rmdir(tmp) == 0);
+}
+
 int main() {
+    test_cheat_region();
     test_sqrt64();
     test_config();
 #if defined(JIT_ENABLED) && !defined(BANANADS_JIT)

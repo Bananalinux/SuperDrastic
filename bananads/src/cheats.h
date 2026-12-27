@@ -12,8 +12,9 @@ namespace bananads {
 
 class Cheats {
 public:
-    // the game's list (game: the ROM's file name without its extension); 0 codes when there is none
-    void load(const std::string& game, const std::string& dir, const std::vector<std::string>& cht_dirs);
+    // the game's list (game: the ROM's file name without its extension; region: its game code's last letter, which a
+    // .cht of another file name has to fit); 0 codes when there is none
+    void load(const std::string& game, char region, const std::string& dir, const std::vector<std::string>& cht_dirs);
     int count() const { return (int)codes_.size(); }
     int enabled() const;
     const std::string& name(int i) const { return codes_[i].Name; }

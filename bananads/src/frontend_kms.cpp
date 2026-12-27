@@ -1952,7 +1952,8 @@ int run_kms(Emu& emu, const Config& cfg) {
     // otherwise. Taken (joined) where the menu gets them, before the emulator's thread starts.
     std::thread cheats_load([&emu, &cfg] {
         const char* data = getenv("BANANADS_DATA");
-        g_cheats.load(emu.game(), cfg.str("cheats.dir", std::string(data && *data ? data : "/data/bananads") + "/cheats"),
+        g_cheats.load(emu.game(), emu.region(),
+                      cfg.str("cheats.dir", std::string(data && *data ? data : "/data/bananads") + "/cheats"),
                       {cfg.str("cheats.retroarch_dir", "/data/retroarch/retroarch/cheats/Nintendo - Nintendo DS"),
                        cfg.str("cheats.system_dir", "/usr/share/libretro/cheats/Nintendo - Nintendo DS")});
     });
