@@ -47,10 +47,10 @@ def got(name, kind="public"):
     return chr(b[0]) if len(b) == SIZE and b == b[:1] * SIZE else "?"
 
 
-def run(name):
+def run(name, *more):
     env = dict(os.environ, BANANADS_DATA=f"{W}/data")
     args = ["headless.frames=5", "console=dsi", "dsi.nand_mb=16", "save.dir=saves", "wifi.dns=off", "resume.on_start=off"]
-    cmd = [BIN, "--frontend", "headless"] + [x for a in args for x in ("--set", a)] + [f"{name}.nds"]
+    cmd = [BIN, "--frontend", "headless"] + [x for a in [*args, *more] for x in ("--set", a)] + [f"{name}.nds"]
     r = subprocess.run(cmd, cwd=W, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
     log = r.stdout.decode(errors="replace")
     if r.returncode:
@@ -182,6 +182,19 @@ os.remove(f"{NAND}.saves")
 save("A", "Z", when=time.time() + 5)
 run("A")
 check("and the next start goes on from there", got("A"), "Z")
+
+# the user adds a dsi_nand.bin that has the title and a save of its own (here BananaDS's NAND, which has its footer)
+clean()
+save("A", "Y")
+run("A")
+shutil.copy(NAND, f"{W}/user.bin")
+clean()
+save("A", "X")
+run("A")
+run("B")  # (A's X goes to removed/)
+os.remove(f"{W}/saves/A.public.sav")
+run("A", f"dsi.nand={W}/user.bin")
+check("a user's NAND: its own save isn't lost", got("A") + got(f"{W}/saves/A.public.sav.nand"), "XY")
 
 # one kind of save only, and another dump (length) of the title: installed again, with what the last quit didn't export
 rom("A", A, private=0)

@@ -841,18 +841,22 @@ std::optional<DSi_NAND::NANDImage> Emu::setup_nand(const std::array<uint8_t, 0x1
                     else if (known && !(fresh && ours == in_nand)) take_theirs = save_hash(theirs) != was.hash;
                     else take_theirs = blank ? mtime_of(p) >= mtime_of(kept) : mtime_of(p) > nand_time;
                 }
-                // the one not taken is kept beside the game, unless it is known to be what the other one came from
-                if (!theirs.empty() && !ours.empty() && theirs != ours) {
-                    const std::vector<uint8_t>& other = take_theirs ? ours : theirs;
-                    if (!known || save_hash(other) != was.hash) {
-                        const std::string aside = dsi_kept_name(p, take_theirs ? ".nand" : ".older");
-                        if (aside.empty() || !write_file_atomic(aside, other.data(), other.size()) || !sync_folder_of(aside))
-                            return give_up("a save that differs from the NAND's can't be kept");
-                        Log(LogLevel::Warn, "[dsi] two different %s saves: %s is used, the other is kept as %s\n", sv.name,
-                            take_theirs ? p.c_str() : "the NAND's", aside.c_str());
-                    }
-                }
                 const std::vector<uint8_t>& use = take_theirs ? theirs : ours;
+                // the one not taken is kept beside the game, unless it is known to be what the other one came from
+                auto set_aside = [&](const std::vector<uint8_t>& other, const char* ext) {
+                    if (other.empty() || other == use || (known && save_hash(other) == was.hash)) return true;
+                    const std::string aside = dsi_kept_name(p, ext);
+                    if (aside.empty() || !write_file_atomic(aside, other.data(), other.size()) || !sync_folder_of(aside))
+                        return false;
+                    Log(LogLevel::Warn, "[dsi] two different %s saves: the one not used is kept as %s\n", sv.name,
+                        aside.c_str());
+                    return true;
+                };
+                if (!use.empty() &&
+                    (!set_aside(take_theirs ? ours : theirs, take_theirs ? ".nand" : ".older") ||
+                     // (and the one a user's NAND came with, when a removed title's was `ours`)
+                     (fresh && !installed && !was.pending && ours != in_nand && !set_aside(in_nand, ".nand"))))
+                    return give_up("a save that isn't used can't be kept");
                 if (!use.empty() && use != in_nand) {
                     const std::string from = take_theirs ? p : kept;
                     SaveMark k = was;
