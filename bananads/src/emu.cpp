@@ -14,6 +14,7 @@
 #include <ctime>
 #include <fstream>
 #include <new>
+#include <algorithm>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -621,10 +622,77 @@ void Emu::restart() {
 // own), a ROM page is page cache the kernel can drop and read again; the mapping is padded to a power of two with
 // zero pages, as melonDS pads a ROM (so it keeps this buffer instead of copying it). A thread at the lowest priority
 // reads the file once, so the game seldom waits on the card for a page.
+//
+// A card that can be pulled out while the game runs (the RG DS Plus's second slot) can't stay behind the mapping: the
+// next page would kill the emulator (SIGBUS). There the thread has the kernel make every page the game's own instead,
+// which moves the ROM into memory under the running game, if that leaves kRomSpare available. If it doesn't, or if
+// memory runs short on the way, the rest stays mapped and the card has to stay in.
 static std::mutex g_maps_mu;
 static std::vector<std::pair<uint8_t*, size_t>> g_maps;  // each mapping: where, how long
 
-static uint8_t* map_rom(const std::string& path, size_t& file_len, size_t& map_len) {
+static constexpr size_t kRomPiece = 4u << 20;           // moved at a time
+static constexpr size_t kRomSpare = (size_t)224 << 20;  // for the emulator and the system beside a ROM in memory
+static constexpr size_t kRomFloor = (size_t)96 << 20;   // available at the least while it is moved
+#ifndef MADV_POPULATE_WRITE
+#define MADV_POPULATE_WRITE 23  // (Linux 5.14)
+#endif
+
+static size_t mem_available() {
+    std::ifstream f("/proc/meminfo");
+    std::string k, unit;
+    size_t kb = 0;
+    while (f >> k >> kb >> unit)
+        if (k == "MemAvailable:") return kb << 10;
+    return 0;
+}
+
+static void rom_into_memory(int fd, uint8_t* base, size_t len, size_t map_len) {
+    pthread_setname_np(pthread_self(), "bds-romread");
+    setpriority(PRIO_PROCESS, 0, 19);
+    const auto t0 = std::chrono::steady_clock::now();
+    size_t left = len;
+    int err = 0, tries = 5;  // (a card can fail a read once and not the next time; one that is gone fails them all)
+    for (size_t off = 0; off < len;) {
+        const size_t n = std::min(kRomPiece, len - off);
+        if (mem_available() < kRomFloor + n) {
+            err = ENOMEM;
+            break;
+        }
+        posix_fadvise(fd, (off_t)off, (off_t)n, POSIX_FADV_WILLNEED);
+        int e = 0;
+        {
+            std::lock_guard<std::mutex> l(g_maps_mu);
+            if (std::find(g_maps.begin(), g_maps.end(), std::make_pair(base, map_len)) == g_maps.end()) {
+                close(fd);  // the game was closed
+                return;
+            }
+            if (madvise(base + off, n, MADV_POPULATE_WRITE) != 0) e = errno;
+        }
+        if (e == EFAULT && tries > 0) {
+            tries--;
+            usleep(200000);
+            continue;
+        }
+        if (e) {
+            err = e;
+        } else {
+            left -= n;
+            tries = 5;
+        }
+        posix_fadvise(fd, (off_t)off, (off_t)n, POSIX_FADV_DONTNEED);  // (the page cache's copy)
+        off += n;
+    }
+    close(fd);
+    const long ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    if (left)
+        Log(LogLevel::Warn, "[emu] ROM: %zu of its %zu MB not moved into memory (%s): the card has to stay in\n",
+            (left + (1u << 20) - 1) >> 20, len >> 20, err == EFAULT ? "can't be read" : strerror(err));
+    else
+        Log(LogLevel::Info, "[emu] ROM in memory (%zu MB, %ld ms)\n", len >> 20, ms);
+}
+
+// on_card: in, the ROM is on a card that can be pulled out; out, that card has to stay in
+static uint8_t* map_rom(const std::string& path, size_t& file_len, size_t& map_len, bool& on_card) {
     int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) return nullptr;
     struct stat st{};
@@ -645,11 +713,19 @@ static uint8_t* map_rom(const std::string& path, size_t& file_len, size_t& map_l
         close(fd);
         return nullptr;
     }
-    close(fd);
     {
         std::lock_guard<std::mutex> l(g_maps_mu);
         g_maps.emplace_back((uint8_t*)base, map_len);
     }
+    if (on_card && mem_available() >= file_len + kRomSpare) {
+        on_card = false;
+        Log(LogLevel::Info, "[emu] ROM mapped (%zu MB), moved into memory in the background\n", file_len >> 20);
+        std::thread(rom_into_memory, fd, (uint8_t*)base, file_len, map_len).detach();
+        return (uint8_t*)base;
+    }
+    close(fd);
+    Log(LogLevel::Info, "[emu] ROM mapped (%zu MB), read in the background%s\n", file_len >> 20,
+        on_card ? ": not enough memory to move it there, the card has to stay in" : "");
     std::thread([path] {  // the file into the page cache, not into this process: the mapping's pages come cheap
         pthread_setname_np(pthread_self(), "bds-romread");
         setpriority(PRIO_PROCESS, 0, 19);
@@ -662,13 +738,11 @@ static uint8_t* map_rom(const std::string& path, size_t& file_len, size_t& map_l
     return (uint8_t*)base;
 }
 
-// Mapped only from the system's own card (/data's filesystem): a ROM on a card that can be pulled out while the game
-// runs (the RG DS Plus's second slot) is read into memory, or the next page it needs would kill the emulator (SIGBUS).
-// Where there is no /data (not BananaOS), every ROM is mapped.
-static bool mappable(const std::string& path) {
+// Any card but the system's own (/data's filesystem). Where there is no /data (not BananaOS), none is.
+static bool on_removable_card(const std::string& path) {
     struct stat data{}, rom{};
-    if (stat("/data", &data) != 0) return true;
-    return stat(path.c_str(), &rom) == 0 && rom.st_dev == data.st_dev;
+    if (stat("/data", &data) != 0) return false;
+    return stat(path.c_str(), &rom) != 0 || rom.st_dev != data.st_dev;
 }
 
 bool rom_unmap(uint8_t* p) {
@@ -686,12 +760,13 @@ bool rom_unmap(uint8_t* p) {
 bool Emu::load_rom(const std::string& path) {
     std::unique_ptr<u8[]> romdata;
     size_t romlen = 0, file_len = 0;
-    if (cfg_.flag("rom.map", true) && mappable(path))
-        if (uint8_t* m = map_rom(path, file_len, romlen)) {
+    bool on_card = on_removable_card(path);
+    if (cfg_.flag("rom.map", true))
+        if (uint8_t* m = map_rom(path, file_len, romlen, on_card)) {
             romdata.reset(m);  // (melonDS's ~CartCommon gives it back through Platform::ROMRelease: rom_unmap)
-            Log(LogLevel::Info, "[emu] ROM mapped (%zu MB), read in the background\n", file_len >> 20);
+            if (on_card) notice("This game runs from its card", "leave the card in while you play");
         }
-    if (!romdata) {  // rom.map=off, a removable card, or the mapping failed: read into memory, straight into the buffer
+    if (!romdata) {  // rom.map=off, or the mapping failed: read into memory, straight into the buffer
         std::ifstream f(path, std::ios::binary | std::ios::ate);
         const std::streamoff n = f ? (std::streamoff)f.tellg() : -1;
         if (n >= 0x200) {
